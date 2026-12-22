@@ -24,8 +24,9 @@ yarn-debug.log*
 yarn-error.log*
 
 # Local env files
-.env*.local
 .env
+.env*
+!.env.example
 
 # Vercel
 .vercel
@@ -40,11 +41,13 @@ next-env.d.ts
 *.swp
 *.swo
 
-# Prisma
 # Logs
 logs
 *.log
 
 # Turbo
 .turbo
-.env*
+
+seed.json
+seed-users.ts
+docs/
