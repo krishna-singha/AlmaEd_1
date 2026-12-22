@@ -1,29 +1,37 @@
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient, Role } from '@prisma/client';
+import { PrismaPg } from '@prisma/adapter-pg';
 import bcrypt from 'bcryptjs';
 
-const prisma = new PrismaClient();
+try {
+  process.loadEnvFile();
+} catch {
+  // .env is optional if environment variables are already set
+}
 
-async function main() {
-  const email = process.env.SEED_ADMIN_EMAIL ?? 'admin@example.com';
-  const password = process.env.SEED_ADMIN_PASSWORD ?? 'change-me-please';
+const connectionString = process.env.DIRECT_URL ?? process.env.DATABASE_URL ?? '';
+const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString }) });
 
-  const existing = await prisma.user.findUnique({ where: { email } });
-  if (existing) {
-    console.log(`Admin already exists: ${email}`);
-    return;
-  }
+async function main(): Promise<void> {
+  const email = process.env.SEED_ADMIN_EMAIL ?? 'admin@almaed.local';
+  const password = process.env.SEED_ADMIN_PASSWORD ?? 'ChangeMe123!';
+  const passwordHash = await bcrypt.hash(password, 12);
 
-  const passwordHash = await bcrypt.hash(password, 10);
-  await prisma.user.create({
-    data: { name: 'Admin', email, passwordHash, role: 'ADMIN' },
+  await prisma.user.upsert({
+    where: { email },
+    update: {},
+    create: {
+      email,
+      name: 'Admin',
+      role: Role.ADMIN,
+      passwordHash,
+      isActive: true,
+    },
   });
-
-  console.log(`Created admin: ${email} (password: ${password} — change it after first login)`);
 }
 
 main()
-  .catch((error) => {
-    console.error(error);
+  .catch((err) => {
+    console.error(err);
     process.exit(1);
   })
   .finally(() => prisma.$disconnect());

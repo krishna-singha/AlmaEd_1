@@ -3,22 +3,34 @@ generator client {
 }
 
 datasource db {
-  provider  = "postgresql"
-  url       = env("DATABASE_URL")
-  directUrl = env("DIRECT_URL")
+  provider = "postgresql"
 }
 
 enum Role {
   ADMIN
   TEACHER
   STUDENT
+  GUARDIAN
+}
+
+enum CoTeacherRole {
+  CO_TEACHER
+  SUBSTITUTE
+  ASSISTANT
 }
 
 enum ClassStatus {
   SCHEDULED
-  COMPLETED // admin marked it ended early; otherwise a class counts as ended an hour after it starts
+  COMPLETED
   CANCELLED
-  REMOVED // a cancelled class admin took off the lists; kept so the weekly top-up won't bring it back
+  REMOVED
+}
+
+enum AttendanceStatus {
+  PRESENT
+  LATE
+  ABSENT
+  EXCUSED
 }
 
 enum ResourceType {
@@ -30,335 +42,82 @@ enum ResourceType {
 enum PaymentStatus {
   PENDING
   PAID
+  FAILED
+  REFUNDED
 }
 
-// A student's account is also used by their parent to log in — there is
-// no separate parent role. See ARCHITECTURE.md "Domain glossary".
-model User {
-  id           String   @id @default(cuid())
-  role         Role
-  name         String
-  email        String   @unique
-  phone        String?
-  // A free-trial account (signed up at /register): AI classes only, until this time. Null for every
-  // account admin creates. prisma/sql/2026-10-27-free-trial.sql.
-  trialEndsAt  DateTime?
-  // Students only: the parent's WhatsApp number. The parent is added to the student's WhatsApp
-  // group to follow along, but their messages never reach the teacher's doubt chat.
-  parentPhone  String?
-  // Null for a student account created via Google sign-in that has never
-  // set a password — credentials login must reject those, not crash.
-  passwordHash String?
-  // Public URL of the profile picture (a small JPEG in the resources bucket
-  // under avatars/<id>.jpg); null shows initials instead.
-  image        String?
-  // Up to 3 extra addresses that also get every notification email (e.g. a
-  // second parent). Login and password reset use only `email`.
-  altEmails    String[] @default([])
-  // Soft delete for admin's "Remove" action — a hard delete would either
-  // be blocked by FKs (batches, payments, resources) or destroy real
-  // history. false means: can't log in, hidden from lists/dropdowns.
-  isActive     Boolean  @default(true)
-  // How this person is addressed over WhatsApp: a teacher with several students writes
-  // "#rahul ..." to pick one. Globally unique rather than unique per teacher, so a tag can
-  // never be ambiguous no matter how batches are reassigned. Null = not on WhatsApp yet.
-  waTag        String?  @unique
-  createdById  String?
-  createdBy    User?    @relation("CreatedUsers", fields: [createdById], references: [id])
-  createdUsers User[]   @relation("CreatedUsers")
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
-
-  teachingBatches   Batch[]         @relation("TeacherBatches")
-  batchMemberships  BatchStudent[]
-  uploadedResources Resource[]      @relation("ResourceUploader")
-  paymentsAsStudent Payment[]       @relation("PaymentStudent")
-  paymentsAsTeacher Payment[]       @relation("PaymentTeacher")
-  recordedPayments  Payment[]       @relation("PaymentRecordedBy")
-  demoClasses       DemoClass[]     @relation("DemoStudent")
-  notifications     Notification[]
-  doubtThreads      DoubtMessage[]  @relation("DoubtThreadStudent")
-  sentDoubtMessages DoubtMessage[]  @relation("DoubtMessageSender")
-  waAsTeacher       WaMessage[]      @relation("WaTeacher")
-  waAsStudent       WaMessage[]      @relation("WaStudent")
-  waConvAsTeacher   WaConversation[] @relation("WaConvTeacher")
-  waConvAsStudent   WaConversation[] @relation("WaConvStudent")
-  stream            TeacherStream?
-  recordings        ClassRecording[]
-  classesTaken      Class[]          @relation("ClassesTaken")
-  classFeedback     ClassFeedback[]
-  attendance        Attendance[]
-  payRate           TeacherPayRate?
-  payouts           TeacherPayout[]
-  progressReports   ProgressReport[]
-  availability      TeacherAvailability[]
-  rescheduleRequests RescheduleRequest[]
-  classNotes        ClassNote[]
-  leaves            TeacherLeave[]
-  quizzesCreated    Quiz[]
-  quizAttempts      QuizAttempt[]
-  activity          ActivityLog[]
-  courseProgress    CourseProgress[]
-  classBookings     ClassBooking[]
-  weeklyDigests     WeeklyDigest[]
-  coTeaching        BatchCoTeacher[]
-  homework          HomeworkSubmission[]
-  emailOptout       EmailOptout?
-  creditPacks       CreditPack[]
-  details           StudentDetails?
-  batchPosts        BatchPost[]
-  onboardingDone    OnboardingDone[]
-  agreements        AgreementAcceptance[]
-
-  @@index([role])
+enum PaymentMethod {
+  UPI
+  BANK_TRANSFER
+  CASH
+  OTHER
 }
 
-// One teacher, one or more students, one shared recurring Meet link.
-// Size 1 = a 1:1 class. See ARCHITECTURE.md "Domain glossary" for why
-// this isn't a separate "Enrollment" table.
-model Batch {
-  id           String   @id @default(cuid())
-  name         String
-  teacherId    String
-  teacher      User     @relation("TeacherBatches", fields: [teacherId], references: [id])
-  meetLink     String
-  scheduleNote String? // free-text schedule description for v1, e.g. "Tue/Thu 5:00pm IST"
-  // Google Drive folder where this batch's assignments are shared and submitted; set by admin.
-  driveLink    String?
-  // Google Sheet (Date, Time, Topic) that admin syncs this batch's classes from.
-  scheduleSheetLink String?
-  // Set when admin removes the batch: it is hidden everywhere (lists, pages, reminders, the
-  // WhatsApp relay) but nothing is deleted, so it can be restored by clearing this.
-  archivedAt   DateTime?
-  // This batch's own Google Calendar on the AlmaEd account (lib/google-calendar.ts), shared with
-  // its teacher and families; null until the first sync makes it.
-  googleCalendarId String?
-  // Admin turned on WhatsApp class reminders for this batch: the relay (almaed repo) then sends
-  // the teacher and each student group a reminder 30 minutes before every class.
-  waReminders Boolean @default(false)
-  // When admin turned on automatic recording, confirming the families were told classes are
-  // recorded: the AlmaEd recorder (almaed-recorder repo) then joins and streams every class. Null = off.
-  autoRecordAt DateTime?
-  // Where this batch's calendar is shared and its class reminders are emailed, as admin set them on
-  // the batch page. Empty means the accounts' own emails (main + extra) - see lib/batch-emails.ts.
-  teacherEmails String[] @default([])
-  familyEmails  String[] @default([])
-  // Which admin dashboard the batch belongs to (lib/workspace.ts): 'main' (Google Meet classes) or
-  // 'zoom' (the Zoom dashboard). Each dashboard shows only its own batches and their classes.
-  workspace     String   @default("main")
-  // Where its classes happen: 'google_meet' or 'zoom'. meetLink holds that platform's join link.
-  platform      String   @default("google_meet")
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
-
-  students      BatchStudent[]
-  classes       Class[]
-  weeklySlots   WeeklySlot[]
-  resources     Resource[]
-  doubtMessages DoubtMessage[]
-  quizzes       Quiz[]
-  bookings      ClassBooking[]
-  coTeachers    BatchCoTeacher[]
-  posts         BatchPost[]
-
-  @@index([teacherId])
+enum RequestStatus {
+  PENDING
+  APPROVED
+  DECLINED
 }
 
-model BatchStudent {
-  id        String   @id @default(cuid())
-  batchId   String
-  batch     Batch    @relation(fields: [batchId], references: [id], onDelete: Cascade)
-  studentId String
-  student   User     @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  createdAt DateTime @default(now())
-
-  @@unique([batchId, studentId])
-  @@index([studentId])
+enum DemoStatus {
+  NEW
+  CONTACTED
+  SCHEDULED
+  CONVERTED
+  CLOSED
 }
 
-// One scheduled occurrence of a Batch's recurring session.
-model Class {
-  id          String      @id @default(cuid())
-  batchId     String
-  batch       Batch       @relation(fields: [batchId], references: [id], onDelete: Cascade)
-  scheduledAt DateTime
-  status      ClassStatus @default(SCHEDULED)
-  reminderSentAt DateTime?
-  // Set when the class was generated from a weekly slot; null for a one-off (emergency) class.
-  slotId      String?
-  slot        WeeklySlot? @relation(fields: [slotId], references: [id], onDelete: SetNull)
-  // When the WhatsApp relay sent the teacher their "class in ~30 minutes" reminder.
-  teacherWaRemindedAt DateTime?
-  // The "starts in 2 minutes, join now" reminder: when it was emailed (this site) and sent on
-  // WhatsApp (the relay). prisma/sql/2026-10-25-two-minute-reminder.sql.
-  lastCallSentAt DateTime?
-  lastCallWaAt   DateTime?
-  // What the class covers: typed by admin, or synced from the batch's schedule sheet.
-  topic       String?
-  // This class's own Google Meet link (from the sheet or typed by admin); null uses the batch's.
-  meetLink    String?
-  // Who taught it, as admin marked it on the batch page (the batch's teacher or a substitute); null
-  // = not marked yet. prisma/sql/2026-11-03-class-taken-by.sql.
-  takenById   String?
-  takenBy     User?       @relation("ClassesTaken", fields: [takenById], references: [id])
-  createdAt   DateTime    @default(now())
-  recording   ClassRecording?
-  feedback    ClassFeedback[]
-  attendance  Attendance[]
-  rescheduleRequests RescheduleRequest[]
-  note        ClassNote?
-  alertsSent  ClassAlertSent[]
-  location    ClassLocation?
-  revision    RevisionCards?
-
-  @@unique([slotId, scheduledAt])
-  @@index([batchId, scheduledAt])
+enum ConsentPurpose {
+  CLASSES
+  RECORDING
+  AI_ANALYSIS
+  AI_TUTOR
+  WHATSAPP
 }
 
-// A student's rating of a class they had (1-5 stars, optional comment), asked on their dashboard
-// after it ends. Only admin sees them. prisma/sql/2026-11-08-class-feedback.sql.
-model ClassFeedback {
-  id        String   @id @default(cuid())
-  classId   String
-  class     Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
-  studentId String
-  student   User     @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  stars     Int
-  comment   String?
-  createdAt DateTime @default(now())
-
-  @@unique([classId, studentId])
+enum RecordingStatus {
+  NONE
+  STAGED
+  PUBLISHED
+  FAILED
 }
 
-// Whether a student was at a class, as the teacher (or admin) marked it after it started; no row =
-// not marked. markedById is who saved it. prisma/sql/2026-11-08-attendance.sql.
-model Attendance {
-  id         String   @id @default(cuid())
-  classId    String
-  class      Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
-  studentId  String
-  student    User     @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  present    Boolean
-  markedById String
-  markedAt   DateTime @default(now())
-
-  @@unique([classId, studentId])
-  @@index([studentId])
+enum AiSeatRequestStatus {
+  PENDING
+  APPROVED
+  DECLINED
 }
 
-// A monthly progress report as admin emailed it to the family (admin → Reports); kept so admin sees
-// who has had theirs. month is "2026-10" (IST). prisma/sql/2026-11-08-progress-reports.sql.
-model ProgressReport {
-  id        String   @id @default(cuid())
-  studentId String
-  student   User     @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  month     String
-  body      String
-  sentAt    DateTime @default(now())
-
-  @@unique([studentId, month])
+enum AiSummaryStatus {
+  DRAFT
+  APPROVED
 }
 
-// A batch's repeating weekly class, e.g. every Tuesday at 17:30 IST. Classes for the next few
-// weeks are generated from it, so admin doesn't add each one by hand.
-model WeeklySlot {
-  id        String   @id @default(cuid())
-  batchId   String
-  batch     Batch    @relation(fields: [batchId], references: [id], onDelete: Cascade)
-  weekday   Int // 0 = Sunday ... 6 = Saturday, in IST
-  time      String // "HH:MM", IST
-  createdAt DateTime @default(now())
-  classes   Class[]
-
-  @@unique([batchId, weekday, time])
+enum ConsentMethod {
+  WEB_CHECKBOX
+  SIGNED_FORM
 }
 
-// A file a teacher shares with a batch: assignment, test, or note.
-// One entity with a `type`, not separate tables — see ARCHITECTURE.md.
-model Resource {
-  id         String       @id @default(cuid())
-  batchId    String
-  batch      Batch        @relation(fields: [batchId], references: [id], onDelete: Cascade)
-  uploadedById String
-  uploadedBy User         @relation("ResourceUploader", fields: [uploadedById], references: [id])
-  type       ResourceType
-  title      String
-  fileUrl    String
-  // Deadline for an ASSIGNMENT/TEST to be completed by — optional since a
-  // NOTE has no deadline, and even assignments/tests aren't required to set
-  // one.
-  dueAt      DateTime?
-  // Set by the WhatsApp relay once the file is posted to the students' groups.
-  waMessageId String?     @unique
-  createdAt  DateTime     @default(now())
-  submissions HomeworkSubmission[]
-
-  @@index([batchId, createdAt])
+enum TranscriptStatus {
+  PENDING
+  READY
+  MISSING
+  SKIPPED_NO_CONSENT
 }
 
-// Tracked, not processed: money moves off-platform, admin marks status.
-model Payment {
-  id           String        @id @default(cuid())
-  studentId    String
-  student      User          @relation("PaymentStudent", fields: [studentId], references: [id])
-  teacherId    String
-  teacher      User          @relation("PaymentTeacher", fields: [teacherId], references: [id])
-  amount       Decimal       @db.Decimal(10, 2)
-  status       PaymentStatus @default(PENDING)
-  note         String?
-  recordedById String
-  recordedBy   User          @relation("PaymentRecordedBy", fields: [recordedById], references: [id])
-  // The parent tapped "I've paid" on their Fees page, with an optional UPI reference. Only admin
-  // marks it PAID (received); this just tells admin to check.
-  parentPaidAt    DateTime?
-  parentReference String?
-  createdAt    DateTime      @default(now())
-  updatedAt    DateTime      @updatedAt
-  reminders    PaymentReminder[]
-  discount     PaymentDiscount?
-  dueDate      PaymentDueDate?
-
-  @@index([studentId])
-  @@index([teacherId])
+enum DeliveryChannel {
+  EMAIL
+  PUSH
+  WHATSAPP
 }
 
-model Notification {
-  id        String   @id @default(cuid())
-  userId    String
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  type      String // e.g. "CLASS_REMINDER", "RESOURCE_SHARED"
-  message   String
-  channel   String   @default("EMAIL")
-  sentAt    DateTime @default(now())
-
-  @@index([userId, sentAt])
-}
-
-// A private doubt thread between one student and their batch's teacher —
-// not visible to other students in the batch. `studentId` identifies whose
-// thread a message belongs to; `senderId` identifies who actually wrote it
-// (the student asking, or the teacher replying), so both sides' messages
-// live in the same thread.
-model DoubtMessage {
-  id        String   @id @default(cuid())
-  batchId   String
-  batch     Batch    @relation(fields: [batchId], references: [id], onDelete: Cascade)
-  studentId String
-  student   User     @relation("DoubtThreadStudent", fields: [studentId], references: [id], onDelete: Cascade)
-  senderId  String
-  sender    User     @relation("DoubtMessageSender", fields: [senderId], references: [id])
-  body      String?
-  imageUrl  String?
-  // The AI's marks on a student's photo (src/lib/work-check.ts, StoredCheck), made when the teacher
-  // opens the thread; the student sees them once the teacher sends them (aiCheckSentAt).
-  aiCheck       Json?
-  aiCheckSentAt DateTime?
-  // WhatsApp message this row was relayed as (or came from). Written by the
-  // relay: null on a teacher's message means not sent to WhatsApp yet.
-  waMessageId String?  @unique
-  createdAt DateTime @default(now())
-
-  @@index([batchId, studentId, createdAt])
+enum DeliveryStatus {
+  PENDING
+  SENDING
+  SENT
+  FAILED
+  EXPIRED
+  CANCELLED
 }
 
 enum WaDirection {
@@ -368,448 +127,681 @@ enum WaDirection {
 
 enum WaStatus {
   RELAYED
-  FLAGGED // held back because it contained contact details
-  DROPPED // media the relay does not forward
+  FLAGGED
+  DROPPED
 }
 
-// Audit log of everything the WhatsApp relay carried between a teacher and a student.
-// content is ALWAYS the redacted text, never what the sender actually typed.
-model WaMessage {
-  id          String      @id @default(cuid())
-  teacherId   String
-  teacher     User        @relation("WaTeacher", fields: [teacherId], references: [id])
-  studentId   String
-  student     User        @relation("WaStudent", fields: [studentId], references: [id])
-  direction   WaDirection
-  // The inbound WhatsApp id. Unique so a webhook retry cannot relay the same message twice.
-  waMessageId String?     @unique
-  // The relayed copy's id, so a swipe-reply to either copy resolves to this conversation.
-  outMessageId String?
-  content     String
-  status      WaStatus
-  sentAt      DateTime    @default(now())
+// ==========================================
+// 1. IDENTITY & DPDP COMPLIANCE
+// ==========================================
 
-  @@index([teacherId, studentId, sentAt])
-  @@index([outMessageId])
+model User {
+  id           String    @id @default(cuid())
+  role         Role
+  name         String
+  email        String    @unique
+  phone        String?
+  passwordHash String?
+  image        String?
+  isActive     Boolean   @default(true)
+  dateOfBirth  DateTime? @db.Date
+  waTag        String?   @unique
+  trialEndsAt  DateTime? @db.Timestamptz
+  timeZone     String    @default("Asia/Kolkata")
+  authId       String?   @unique @db.Uuid
+  deletedAt    DateTime? @db.Timestamptz
+  createdAt    DateTime  @default(now()) @db.Timestamptz
+  updatedAt    DateTime  @updatedAt @db.Timestamptz
+
+  teachingBatches    Batch[]               @relation("TeacherBatches")
+  batchMemberships   BatchStudent[]
+  coTeaching         BatchCoTeacher[]
+  coTeachersAdded    BatchCoTeacher[]      @relation("CoTeacherAddedBy")
+  classesTaught      Class[]               @relation("ClassTeacher")
+  uploadedResources  Resource[]            @relation("ResourceUploader")
+  uploadedMaterials  ClassMaterial[]       @relation("ClassMaterialUploader")
+  paymentsAsStudent  Payment[]             @relation("PaymentStudent")
+  paymentsAsTeacher  Payment[]             @relation("PaymentTeacher")
+  recordedPayments   Payment[]             @relation("PaymentRecordedBy")
+  doubtThreads       DoubtMessage[]        @relation("DoubtThreadStudent")
+  sentDoubtMessages  DoubtMessage[]        @relation("DoubtMessageSender")
+  waAsTeacher        WaMessage[]           @relation("WaTeacher")
+  waAsStudent        WaMessage[]           @relation("WaStudent")
+  waReviewed         WaMessage[]           @relation("WaReviewer")
+  waConvAsTeacher    WaConversation[]      @relation("WaConvTeacher")
+  waConvAsStudent    WaConversation[]      @relation("WaConvStudent")
+  classFeedback      ClassFeedback[]
+  attendance         Attendance[]          @relation("AttendanceStudent")
+  attendanceMarked   Attendance[]          @relation("AttendanceMarker")
+  payRate            TeacherPayRate?
+  payouts            TeacherPayout[]       @relation("PayoutTeacher")
+  payoutsRecorded    TeacherPayout[]       @relation("PayoutRecorder")
+  progressReports    ProgressReport[]
+  availability        Availability[]
+  rescheduleRequests  RescheduleRequest[]   @relation("RescheduleRequester")
+  rescheduleDecided   RescheduleRequest[]   @relation("RescheduleDecider")
+  classNotes          ClassNote[]
+  classTranscripts    ClassTranscript[]
+  leaves              Leave[]
+  quizzesCreated     Quiz[]
+  quizAttempts       QuizAttempt[]
+  courseProgress     CourseProgress[]
+  classBookings      ClassBooking[]
+  homework           HomeworkSubmission[]
+  emailOptout        EmailOptout?
+  pushSubscriptions  PushSubscription[]
+  googleConnection   GoogleConnection?
+  calendarEvents     CalendarEvent[]
+  chatMemberships    ChatMember[]
+  pollVotes          PollVote[]
+  batchPosts         BatchPost[]
+  guardianStudents   GuardianStudent[]     @relation("GuardianUser")
+  studentGuardians   GuardianStudent[]     @relation("StudentUser")
+  consentsAsStudent   Consent[]             @relation("ConsentStudent")
+  consentsAsGuardian  Consent[]             @relation("ConsentGuardian")
+  auditLogs           AuditLog[]
+  aiSessions          AiClassSession[]
+  aiTurns             AiClassTurn[]         @relation("AiTurnStudent")
+  aiTurnsReviewed     AiClassTurn[]         @relation("AiTurnReviewer")
+  aiProgress          AiClassProgress[]
+  aiAttempts          AiClassAttempt[]
+  aiMastery           AiClassMastery[]
+  aiCohortMembers     AiClassCohortMember[]
+  aiSeatRequests      AiClassSeatRequest[]
+  aiSummaries         AiClassSummary[]      @relation("AiSummaryStudent")
+  aiSummariesApproved AiClassSummary[]      @relation("AiSummaryApprover")
+
+  @@index([role, isActive])
 }
 
-// The two WhatsApp groups that carry one teacher-student conversation. Each holds that one
-// person, the admin, and the relay number for their side; the teacher and the student are
-// never in the same group, so neither ever sees the other's number, while admin reads both.
-//
-// The group itself identifies the conversation, which is why no #tag is needed: a message
-// arriving in a known group already says who it is from and who it is for.
-//
-// The relay creates the groups and fills the ids in, because AlmaEd cannot reach gowa once
-// it is deployed - gowa holds a WhatsApp session on a machine at home.
-model WaConversation {
-  id              String   @id @default(cuid())
-  teacherId       String
-  teacher         User     @relation("WaConvTeacher", fields: [teacherId], references: [id])
-  studentId       String
-  student         User     @relation("WaConvStudent", fields: [studentId], references: [id])
-  teacherGroupJid String?  @unique
-  studentGroupJid String?  @unique
-  // The batch name the groups were last named after, so a rename on the site can be noticed
-  // and pushed to WhatsApp instead of the two drifting apart.
-  groupName       String?
-  // Set when WhatsApp would not let the relay add someone, so admin knows to invite by hand.
-  note            String?
-  // Admin pasted the invite link of a WhatsApp group the student already has. The relay joins
-  // it with the student-facing number, uses it instead of making a new group, and clears this.
-  studentGroupInvite String?
-  // The student group was one that already existed: the relay never renames it.
-  existingGroup   Boolean  @default(false)
-  // Admin asked (on the batch page) for a new group to be made. Groups are only ever made on
-  // request, never just because a batch was created; the relay clears this once it's done.
-  wantsNewGroup   Boolean  @default(false)
-  // The batch's Drive folder link as last written into the student group's description, so the
-  // relay updates the description once whenever admin changes the link.
-  groupTopicLink  String?
-  // The parent number the relay last added to the student group, so a new or changed parent
-  // number on the site is added once (and a replaced one removed).
-  parentJidAdded  String?
-  // Admin removed the batch: the relay empties the group (removes the student and parent; a
-  // family's own linked group is only left) and leaves it, then clears the group ids and this.
-  removeGroup     Boolean  @default(false)
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
+model GuardianStudent {
+  guardianId   String
+  guardian     User      @relation("GuardianUser", fields: [guardianId], references: [id], onDelete: Cascade)
+  studentId    String
+  student      User      @relation("StudentUser", fields: [studentId], references: [id], onDelete: Cascade)
+  relationship String?
+  isPrimary    Boolean   @default(false)
+  verifiedAt   DateTime? @db.Timestamptz
+  createdAt    DateTime  @default(now()) @db.Timestamptz
 
-  @@unique([teacherId, studentId])
-}
-
-// Small site-wide values that aren't worth a table each, e.g. the Google Calendar connection.
-model AppSetting {
-  key       String   @id
-  value     String
-  updatedAt DateTime @updatedAt
-}
-
-// One Google Calendar event per class: on its batch calendar (userId '') or in a connected
-// person's own "AlmaED classes" calendar (their userId). classId is not a relation on purpose:
-// when a class is deleted (e.g. by a sheet sync) the row must outlive it until its event is deleted.
-// hash is of what was last sent, so an unchanged class costs no API call.
-model CalendarEvent {
-  id         String   @id @default(cuid())
-  classId    String
-  userId     String
-  calendarId String? // null only on rows from before it was recorded
-  eventId    String
-  hash      String
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-
-  @@unique([classId, userId])
-}
-
-// A teacher's or student's own Google account, connected from their dashboard: AlmaEd writes their
-// classes into the "AlmaED classes" calendar it made there (lib/google-calendar.ts). Dropped if they
-// revoke access in Google or delete that calendar.
-model GoogleConnection {
-  userId       String   @id
-  email        String
-  refreshToken String // encrypted, lib/token-seal.ts
-  calendarId   String? // null on connections from the first version: skipped until they connect again
-  updatedAt    DateTime @updatedAt
-}
-
-// One AI-written lesson served on the home page, for its 3-per-visitor-per-day limit. `visitor`
-// is a hash of the IP address (never the address itself).
-model AiLessonUse {
-  id        String   @id @default(cuid())
-  visitor   String
-  createdAt DateTime @default(now())
-
-  @@index([visitor, createdAt])
-}
-
-// A teacher for demo classes only: added by admin in the Demo classes tab. Not a User: no login,
-// and never listed with the real teachers or batches.
-model DemoTeacher {
-  id        String      @id @default(cuid())
-  name      String
-  email     String?
-  phone     String? // WhatsApp
-  createdAt DateTime    @default(now())
-  demos     DemoClass[]
-}
-
-// A one-off demo class, scheduled by admin. The student is either an existing student account
-// (studentId) or someone new whose details admin typed in (the student* fields, no login). It
-// sends a confirmation when booked and a reminder 30 minutes before, by email (this site) and
-// WhatsApp (the relay, CRM_GoWa).
-model DemoClass {
-  id            String      @id @default(cuid())
-  scheduledAt   DateTime
-  topic         String?
-  meetLink      String
-  status        ClassStatus @default(SCHEDULED)
-  teacherId     String
-  teacher       DemoTeacher @relation(fields: [teacherId], references: [id])
-  studentId     String?
-  student       User?       @relation("DemoStudent", fields: [studentId], references: [id])
-  studentName   String?
-  studentEmail  String?
-  studentPhone  String?
-  parentPhone   String?
-  // Email reminder sent (site), WhatsApp confirmation and reminder sent (relay).
-  reminderSentAt DateTime?
-  waConfirmedAt  DateTime?
-  waRemindedAt   DateTime?
-  createdAt     DateTime    @default(now())
-
-  @@index([scheduledAt])
-}
-
-// Class recordings on the AlmaEd YouTube channel (lib/recordings.ts). Each teacher has one reusable
-// YouTube stream that OBS sends to; the stream key itself is never stored, YouTube is asked for it.
-model TeacherStream {
-  teacherId String   @id
-  teacher   User     @relation(fields: [teacherId], references: [id], onDelete: Cascade)
-  streamId  String
-  createdAt DateTime @default(now())
-}
-
-enum RecordingStatus {
-  CREATED // broadcast made, nobody has streamed yet
-  LIVE
-  RECORDED
-  MISSING // nobody streamed by 30 minutes after the end
-  PRIVACY_WARNING // YouTube says the video is Public
-}
-
-// One per class (the unlisted YouTube broadcast; its id is the video id), or a teacher's test
-// stream (classId null, isTest). videoId is null only for a moment while a start is in flight.
-model ClassRecording {
-  id                 String          @id @default(cuid())
-  classId            String?         @unique
-  class              Class?          @relation(fields: [classId], references: [id], onDelete: Cascade)
-  teacherId          String
-  teacher            User            @relation(fields: [teacherId], references: [id])
-  videoId            String?
-  title              String
-  scheduledAt        DateTime
-  endsAt             DateTime
-  status             RecordingStatus @default(CREATED)
-  consentConfirmedAt DateTime?
-  isTest             Boolean         @default(false)
-  // Recorded by the AlmaEd recorder, not the teacher's OBS: its own YouTube stream for this class
-  // (deleted once the class is recorded or missing), when the recorder took the job, and when
-  // admin was told it hadn't by the class's start.
-  botStreamId        String?
-  botClaimedAt       DateTime?
-  botAlertedAt       DateTime?
-  checkedAt          DateTime?
-  createdAt          DateTime        @default(now())
-
-  @@index([status, endsAt])
-  @@index([teacherId, isTest])
-}
-
-// AI general classes (/student/ai-general): a student's time in a class, the doubts they asked
-// (text only: never audio, and personal details scrubbed out first), and where they got to.
-// `studentId` is the User id (no relation, so the User model is unchanged).
-model AiClassSession {
-  id        String        @id @default(cuid())
-  studentId String
-  lessonId  String
-  startedAt DateTime      @default(now())
-  endedAt   DateTime?
-  turns     AiClassTurn[]
-
-  @@index([studentId, startedAt])
-  @@map("ai_class_sessions")
-}
-
-model AiClassTurn {
-  id        String         @id @default(cuid())
-  sessionId String
-  session   AiClassSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
-  studentId String
-  beatId    String
-  question  String
-  answer    String
-  // Redirected (off-topic, unsafe, personal) or failed a check (maths, safety): for admin to look at.
-  flagged   Boolean        @default(false)
-  reason    String?
-  createdAt DateTime       @default(now())
-
-  @@index([studentId, createdAt])
-  @@index([flagged, createdAt])
-  @@map("ai_class_turns")
-}
-
-model AiClassProgress {
-  id         String   @id @default(cuid())
-  studentId  String
-  lessonId   String
-  lastBeatId String
-  // { [beatId]: true | false }: the latest answer to each check.
-  checks     Json     @default("{}")
-  updatedAt  DateTime @updatedAt
-
-  @@unique([studentId, lessonId])
-  @@map("ai_class_progress")
-}
-
-// A practice question being worked on: the hint ladder's state (src/lib/ai-classes/ladder.ts), kept
-// here so no message from the child can change it. One row per try at a question.
-model AiClassAttempt {
-  id             String    @id @default(cuid())
-  studentId      String
-  lessonId       String
-  questionId     String
-  conceptId      String
-  attempts       Int       @default(0)
-  hintLevel      Int       @default(0)
-  solved         Boolean   @default(false)
-  revealed       Boolean   @default(false)
-  // What the child's wrong answers showed (misconception ids), and their answers as typed.
-  misconceptions String[]  @default([])
-  answers        String[]  @default([])
-  startedAt      DateTime  @default(now())
-  finishedAt     DateTime?
-
-  @@index([studentId, startedAt])
-  @@index([conceptId, finishedAt])
-  @@map("ai_class_attempts")
-}
-
-// How well a student knows each concept (0-1, src/lib/ai-classes/mastery.ts).
-model AiClassMastery {
-  id        String   @id @default(cuid())
-  studentId String
-  lessonId  String
-  conceptId String
-  p         Float
-  updatedAt DateTime @updatedAt
-
-  @@unique([studentId, lessonId, conceptId])
-  @@map("ai_class_mastery")
-}
-
-// The founding cohorts: only students in an enabled cohort see the classes.
-model AiClassCohort {
-  id        String                @id @default(cuid())
-  name      String
-  enabled   Boolean               @default(false)
-  createdAt DateTime              @default(now())
-  members   AiClassCohortMember[]
-
-  @@map("ai_class_cohorts")
-}
-
-model AiClassCohortMember {
-  id        String        @id @default(cuid())
-  cohortId  String
-  cohort    AiClassCohort @relation(fields: [cohortId], references: [id], onDelete: Cascade)
-  studentId String
-  addedAt   DateTime      @default(now())
-
-  @@unique([cohortId, studentId])
+  @@id([guardianId, studentId])
   @@index([studentId])
-  @@map("ai_class_cohort_members")
+  @@map("guardian_students")
 }
 
-// A parent's consent for their child to use the classes (scope: basic | handwriting_review).
-model AiClassConsent {
-  id         String   @id @default(cuid())
-  studentId  String
-  parentName String
-  scope      String
-  createdAt  DateTime @default(now())
+model Consent {
+  id            String         @id @default(cuid())
+  studentId     String
+  student       User           @relation("ConsentStudent", fields: [studentId], references: [id], onDelete: Restrict)
+  guardianId    String
+  guardian      User           @relation("ConsentGuardian", fields: [guardianId], references: [id], onDelete: Restrict)
+  purpose       ConsentPurpose
+  noticeVersion String
+  method        ConsentMethod
+  ipHash        String?
+  userAgent     String?
+  evidenceUrl   String?
+  grantedAt     DateTime       @default(now()) @db.Timestamptz
+  withdrawnAt   DateTime?      @db.Timestamptz
 
-  @@index([studentId])
-  @@map("ai_class_consents")
+  @@index([studentId, purpose, withdrawnAt])
+  @@index([guardianId])
+  @@map("consents")
 }
 
-// "Request a seat": a student not in a cohort yet asks to join; admin approves (adds them to a cohort).
-model AiClassSeatRequest {
-  id        String    @id @default(cuid())
+model LoginAttempt {
+  id     String   @id @default(cuid())
+  email  String
+  ipHash String?
+  at     DateTime @default(now()) @db.Timestamptz
+
+  @@index([email, at])
+  @@index([at])
+  @@map("login_attempts")
+}
+
+// ==========================================
+// 2. MEETINGS (GOOGLE MEET) & SCHEDULING
+// ==========================================
+
+model Batch {
+  id               String    @id @default(cuid())
+  name             String
+  teacherId        String
+  teacher          User      @relation("TeacherBatches", fields: [teacherId], references: [id], onDelete: Restrict)
+  durationMinutes  Int       @default(60)
+  timeZone         String    @default("Asia/Kolkata")
+  scheduleNote     String?
+  driveLink        String?
+  archivedAt       DateTime? @db.Timestamptz
+  googleCalendarId String?
+  waReminders      Boolean   @default(true)
+  createdAt        DateTime  @default(now()) @db.Timestamptz
+  updatedAt        DateTime  @updatedAt @db.Timestamptz
+
+  students      BatchStudent[]
+  coTeachers    BatchCoTeacher[]
+  classes       Class[]
+  weeklySlots   WeeklySlot[]
+  resources     Resource[]
+  doubtMessages DoubtMessage[]
+  quizzes       Quiz[]
+  bookings      ClassBooking[]
+  posts         BatchPost[]
+
+  @@index([teacherId])
+}
+
+model BatchStudent {
+  batchId   String
+  batch     Batch    @relation(fields: [batchId], references: [id], onDelete: Cascade)
   studentId String
-  note      String?
-  status    String    @default("pending") // pending | approved | declined
-  createdAt DateTime  @default(now())
-  decidedAt DateTime?
+  student   User     @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now()) @db.Timestamptz
 
-  @@index([status, createdAt])
-  @@map("ai_class_seat_requests")
+  @@id([batchId, studentId])
+  @@index([studentId])
 }
 
-// A weekly summary for a student's parents, drafted from aggregate numbers only; a mentor edits and
-// approves it. Never sent automatically.
-model AiClassSummary {
-  id         String    @id @default(cuid())
-  studentId  String
-  weekStart  DateTime
-  text       String
-  status     String    @default("draft") // draft | approved
-  approvedBy String?
-  approvedAt DateTime?
-  createdAt  DateTime  @default(now())
-
-  @@unique([studentId, weekStart])
-  @@map("ai_class_summaries")
-}
-
-// A teacher's pay for each class they take, in rupees. Admin → Payouts.
-model TeacherPayRate {
-  teacherId String   @id
-  teacher   User     @relation(fields: [teacherId], references: [id], onDelete: Cascade)
-  perClass  Int
-  updatedAt DateTime @default(now()) @updatedAt
-
-  @@map("teacher_pay_rates")
-}
-
-// A month's payout once admin marks it paid: the classes and amount at that moment.
-model TeacherPayout {
-  id           String   @id @default(cuid())
-  teacherId    String
-  teacher      User     @relation(fields: [teacherId], references: [id], onDelete: Cascade)
-  month        String // "2026-11", IST
-  classes      Int
-  amount       Int // rupees
-  paidAt       DateTime @default(now())
-  recordedById String
-
-  @@unique([teacherId, month])
-  @@map("teacher_payouts")
-}
-
-// Weekly free hours a teacher marks, in IST. Admin → Availability finds who is free for a class time.
-model TeacherAvailability {
-  id        String   @id @default(cuid())
+model BatchCoTeacher {
+  batchId   String
+  batch     Batch         @relation(fields: [batchId], references: [id], onDelete: Cascade)
   teacherId String
-  teacher   User     @relation(fields: [teacherId], references: [id], onDelete: Cascade)
-  weekday   Int // 0 = Sunday ... 6 = Saturday
-  start     String // "HH:MM"
-  end       String // "HH:MM"
-  createdAt DateTime @default(now())
+  teacher   User          @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  role      CoTeacherRole @default(CO_TEACHER)
+  note      String?
+  addedById String?
+  addedBy   User?         @relation("CoTeacherAddedBy", fields: [addedById], references: [id], onDelete: SetNull)
+  createdAt DateTime      @default(now()) @db.Timestamptz
 
-  @@index([weekday])
-  @@map("teacher_availability")
+  @@id([batchId, teacherId])
+  @@index([teacherId])
+  @@index([addedById])
+  @@map("batch_co_teachers")
 }
 
-// A student or teacher asks to move a class. The batch's teacher (for a student's request) or admin
-// approves; the class then moves (lib/class-move.ts). status: PENDING, APPROVED or DECLINED.
-model RescheduleRequest {
-  id            String    @id @default(cuid())
-  classId       String
-  class         Class     @relation(fields: [classId], references: [id], onDelete: Cascade)
-  requestedById String
-  requestedBy   User      @relation(fields: [requestedById], references: [id], onDelete: Cascade)
-  newAt         DateTime
-  reason        String?
-  status        String    @default("PENDING")
-  decidedById   String?
-  decidedAt     DateTime?
-  createdAt     DateTime  @default(now())
+model WeeklySlot {
+  id        String   @id @default(cuid())
+  batchId   String
+  batch     Batch    @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  weekday   Int
+  time      String
+  timeZone  String   @default("Asia/Kolkata")
+  createdAt DateTime @default(now()) @db.Timestamptz
+  classes   Class[]
 
-  @@index([status, createdAt])
-  @@map("reschedule_requests")
+  @@unique([batchId, weekday, time])
 }
 
-// What the teacher writes after a class: topic covered, homework and a note for the family.
-// Students (and parents, on the same login) see it on their dashboard.
+enum ClassKind {
+  CLASS
+  TEST
+}
+
+model Class {
+  id                        String          @id @default(cuid())
+  batchId                   String
+  batch                     Batch           @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  teacherId                 String
+  teacher                   User            @relation("ClassTeacher", fields: [teacherId], references: [id], onDelete: Restrict)
+  scheduledAt               DateTime        @db.Timestamptz
+  durationMinutes           Int             @default(60)
+  kind                      ClassKind       @default(CLASS)
+  status                    ClassStatus     @default(SCHEDULED)
+  version                   Int             @default(1)
+  slotId                    String?
+  slot                      WeeklySlot?     @relation(fields: [slotId], references: [id], onDelete: SetNull)
+  topic                     String?
+  meetCode                  String?
+  calendarEventId           String?         @unique
+  geminiDocId               String?
+  driveRecordingUrl         String?
+  recordingStatus           RecordingStatus @default(NONE)
+  recordingStagingKey       String?
+  recordingStagingExpiresAt DateTime?       @db.Timestamptz
+  recordingStagedById       String?
+  recordingLeaseUntil       DateTime?       @db.Timestamptz
+  recordingAttempts         Int             @default(0)
+  joinUrl                   String?
+  inPersonAddress           String?
+  createdAt                 DateTime        @default(now()) @db.Timestamptz
+  updatedAt                 DateTime        @updatedAt @db.Timestamptz
+
+  feedback           ClassFeedback[]
+  attendance         Attendance[]
+  rescheduleRequests RescheduleRequest[]
+  note               ClassNote?
+  transcript         ClassTranscript?
+  revision           RevisionCards?
+  calendarEvents     CalendarEvent[]
+  materials          ClassMaterial[]
+
+  @@unique([slotId, scheduledAt])
+  @@index([status, scheduledAt])
+  @@index([teacherId, scheduledAt])
+  @@index([batchId, status, scheduledAt])
+  @@index([meetCode])
+}
+
+model ClassMaterial {
+  id           String   @id @default(cuid())
+  classId      String
+  class        Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
+  uploadedById String
+  uploadedBy   User     @relation("ClassMaterialUploader", fields: [uploadedById], references: [id], onDelete: Restrict)
+  title        String
+  notes        String?  @db.Text
+  fileKey      String?
+  fileName     String?
+  mimeType     String?
+  sizeBytes    Int?
+  createdAt    DateTime @default(now()) @db.Timestamptz
+  updatedAt    DateTime @updatedAt @db.Timestamptz
+
+  @@index([classId, createdAt])
+  @@index([uploadedById])
+  @@map("class_materials")
+}
+
+model Attendance {
+  classId    String
+  class      Class            @relation(fields: [classId], references: [id], onDelete: Cascade)
+  studentId  String
+  student    User             @relation("AttendanceStudent", fields: [studentId], references: [id], onDelete: Restrict)
+  status     AttendanceStatus @default(PRESENT)
+  markedById String?
+  markedBy   User?            @relation("AttendanceMarker", fields: [markedById], references: [id], onDelete: SetNull)
+  markedAt   DateTime         @default(now()) @db.Timestamptz
+
+  @@id([classId, studentId])
+  @@index([studentId])
+  @@index([markedById])
+}
+
 model ClassNote {
   classId    String   @id
   class      Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
   teacherId  String
-  teacher    User     @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  teacher    User     @relation(fields: [teacherId], references: [id], onDelete: Restrict)
   covered    String?
   homework   String?
   familyNote String?
-  updatedAt  DateTime @default(now()) @updatedAt
+  updatedAt  DateTime @default(now()) @updatedAt @db.Timestamptz
 
+  @@index([teacherId])
   @@map("class_notes")
 }
 
-// Days a teacher can't teach, "YYYY-MM-DD" in IST, from..to inclusive.
-model TeacherLeave {
-  id        String   @id @default(cuid())
-  teacherId String
-  teacher   User     @relation(fields: [teacherId], references: [id], onDelete: Cascade)
-  from      String
-  to        String
-  note      String?
-  createdAt DateTime @default(now())
+model ClassFeedback {
+  classId   String
+  class     Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
+  studentId String
+  student   User     @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  stars     Int
+  comment   String?
+  createdAt DateTime @default(now()) @db.Timestamptz
 
-  @@index([to])
-  @@map("teacher_leaves")
+  @@id([classId, studentId])
+  @@index([studentId])
 }
 
-// Days nobody teaches, "YYYY-MM-DD" in IST.
+model Availability {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role      Role
+  weekday   Int
+  start     String
+  end       String
+  createdAt DateTime @default(now()) @db.Timestamptz
+
+  @@index([userId, role, weekday])
+  @@map("availabilities")
+}
+
+model Leave {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role      Role
+  startDate String
+  endDate   String
+  note      String?
+  createdAt DateTime @default(now()) @db.Timestamptz
+
+  @@index([userId, role, endDate])
+  @@map("leaves")
+}
+
 model Holiday {
   id        String   @id @default(cuid())
   date      String   @unique
   name      String
-  createdAt DateTime @default(now())
+  createdAt DateTime @default(now()) @db.Timestamptz
 
   @@map("holidays")
 }
 
-// A quiz a teacher posts to a batch. questions: [{ prompt, options[], answer }] (lib/quiz.ts).
+model RescheduleRequest {
+  id            String        @id @default(cuid())
+  classId       String
+  class         Class         @relation(fields: [classId], references: [id], onDelete: Cascade)
+  requestedById String
+  requestedBy   User          @relation("RescheduleRequester", fields: [requestedById], references: [id], onDelete: Restrict)
+  newAt         DateTime      @db.Timestamptz
+  reason        String?
+  status        RequestStatus @default(PENDING)
+  decidedById   String?
+  decidedBy     User?         @relation("RescheduleDecider", fields: [decidedById], references: [id], onDelete: SetNull)
+  decidedAt     DateTime?     @db.Timestamptz
+  createdAt     DateTime      @default(now()) @db.Timestamptz
+
+  @@index([status, createdAt])
+  @@index([classId])
+  @@index([requestedById])
+  @@map("reschedule_requests")
+}
+
+model ClassBooking {
+  id        String        @id @default(cuid())
+  batchId   String
+  batch     Batch         @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  studentId String
+  student   User          @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  at        DateTime      @db.Timestamptz
+  note      String?
+  status    RequestStatus @default(PENDING)
+  createdAt DateTime      @default(now()) @db.Timestamptz
+
+  @@index([status, at])
+  @@index([batchId, at])
+  @@index([studentId])
+  @@map("class_bookings")
+}
+
+model GoogleConnection {
+  userId          String   @id
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  email           String
+  refreshTokenEnc String
+  calendarId      String?
+  updatedAt       DateTime @updatedAt @db.Timestamptz
+}
+
+model CalendarEvent {
+  classId    String
+  class      Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  calendarId String?
+  eventId    String
+  hash       String
+  createdAt  DateTime @default(now()) @db.Timestamptz
+  updatedAt  DateTime @updatedAt @db.Timestamptz
+
+  @@id([classId, userId])
+  @@index([userId])
+}
+
+// ==========================================
+// 3. INSIGHTS (MEET TRANSCRIPTS & AI)
+// ==========================================
+
+model ClassTranscript {
+  classId       String           @id
+  class         Class            @relation(fields: [classId], references: [id], onDelete: Cascade)
+  teacherId     String
+  teacher       User             @relation(fields: [teacherId], references: [id], onDelete: Restrict)
+  status        TranscriptStatus @default(PENDING)
+  rawText       String?
+  expiresAt     DateTime?        @db.Timestamptz
+  analysis      Json?
+  modelVersion  String?
+  promptVersion String?
+  analysedAt    DateTime?        @db.Timestamptz
+  updatedAt     DateTime         @updatedAt @db.Timestamptz
+
+  @@index([status, updatedAt])
+  @@index([teacherId])
+  @@map("class_transcripts")
+}
+
+model RevisionCards {
+  classId   String   @id
+  class     Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
+  cards     Json
+  fromText  String?
+  createdAt DateTime @default(now()) @db.Timestamptz
+
+  @@map("revision_cards")
+}
+
+model ProgressReport {
+  studentId String
+  student   User     @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  month     String
+  body      String
+  sentAt    DateTime @default(now()) @db.Timestamptz
+
+  @@id([studentId, month])
+}
+
+// ==========================================
+// 4. BILLING (PAYMENTS, LEDGER, WALLET, PAYOUTS)
+// ==========================================
+
+model Payment {
+  id               String         @id @default(cuid())
+  studentId        String
+  student          User           @relation("PaymentStudent", fields: [studentId], references: [id], onDelete: Restrict)
+  teacherId        String
+  teacher          User           @relation("PaymentTeacher", fields: [teacherId], references: [id], onDelete: Restrict)
+  amountPaise      Int
+  currency         String         @default("INR")
+  status           PaymentStatus  @default(PENDING)
+  version          Int            @default(1)
+  gatewayOrderId   String?        @unique
+  gatewayPaymentId String?        @unique
+  note             String?
+  dueAt            DateTime?      @db.Timestamptz
+  recordedById     String
+  recordedBy       User           @relation("PaymentRecordedBy", fields: [recordedById], references: [id], onDelete: Restrict)
+  parentPaidAt     DateTime?      @db.Timestamptz
+  parentReference  String?
+  createdAt        DateTime       @default(now()) @db.Timestamptz
+  updatedAt        DateTime       @updatedAt @db.Timestamptz
+
+  @@index([studentId])
+  @@index([teacherId])
+  @@index([recordedById])
+  @@index([status, parentPaidAt])
+}
+
+model TeacherPayRate {
+  teacherId String   @id
+  teacher   User     @relation(fields: [teacherId], references: [id], onDelete: Cascade)
+  perClass  Int
+  updatedAt DateTime @default(now()) @updatedAt @db.Timestamptz
+
+  @@map("teacher_pay_rates")
+}
+
+model TeacherPayout {
+  id           String        @id @default(cuid())
+  teacherId    String
+  teacher      User          @relation("PayoutTeacher", fields: [teacherId], references: [id], onDelete: Restrict)
+  month        String
+  classes      Int
+  rateSnapshot Int           @default(0)
+  amount       Int
+  method       PaymentMethod @default(UPI)
+  reference    String?
+  note         String?
+  paidAt       DateTime @default(now()) @db.Timestamptz
+  recordedById String
+  recordedBy   User     @relation("PayoutRecorder", fields: [recordedById], references: [id], onDelete: Restrict)
+
+  @@index([teacherId, month])
+  @@index([paidAt])
+  @@index([recordedById])
+  @@map("teacher_payouts")
+}
+
+// ==========================================
+// 5. COMMS (DELIVERIES, REALTIME CHAT, RELAY)
+// ==========================================
+
+model Delivery {
+  id                  String          @id @default(uuid()) @db.Uuid
+  dedupeKey           String          @unique
+  channel             DeliveryChannel
+  classId             String?
+  expectedScheduledAt DateTime?       @db.Timestamptz
+  userId              String
+  payload             Json
+  status              DeliveryStatus  @default(PENDING)
+  attempts            Int             @default(0)
+  dueAt               DateTime        @db.Timestamptz
+  nextAttemptAt       DateTime?       @db.Timestamptz
+  expiresAt           DateTime        @db.Timestamptz
+  leaseUntil          DateTime?       @db.Timestamptz
+  sentAt              DateTime?       @db.Timestamptz
+  providerMessageId   String?
+  lastError           String?
+  createdAt           DateTime        @default(now()) @db.Timestamptz
+
+  @@index([channel, dueAt, status])
+  @@index([userId])
+  @@map("delivery")
+}
+
+model DoubtMessage {
+  id        String   @id @default(cuid())
+  batchId   String
+  batch     Batch    @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  studentId String
+  student   User     @relation("DoubtThreadStudent", fields: [studentId], references: [id], onDelete: Restrict)
+  senderId  String
+  sender    User     @relation("DoubtMessageSender", fields: [senderId], references: [id], onDelete: Restrict)
+  body      String?
+  imageUrl  String?
+  aiCheck   Json?
+  createdAt DateTime @default(now()) @db.Timestamptz
+
+  @@index([batchId, studentId, createdAt(sort: Desc)])
+  @@index([senderId])
+}
+
+model ChatMember {
+  userId String
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  topic  String
+
+  @@id([userId, topic])
+  @@map("chat_member")
+}
+
+model WaConversation {
+  id              String   @id @default(cuid())
+  teacherId       String
+  teacher         User     @relation("WaConvTeacher", fields: [teacherId], references: [id], onDelete: Restrict)
+  studentId       String
+  student         User     @relation("WaConvStudent", fields: [studentId], references: [id], onDelete: Restrict)
+  teacherGroupJid String?  @unique
+  studentGroupJid String?  @unique
+  groupName       String?
+  version         Int      @default(1)
+  wantsNewGroup   Boolean  @default(false)
+  removeGroup     Boolean  @default(false)
+  createdAt       DateTime @default(now()) @db.Timestamptz
+  updatedAt       DateTime @updatedAt @db.Timestamptz
+
+  @@unique([teacherId, studentId])
+  @@index([studentId])
+}
+
+model WaMessage {
+  id           String      @id @default(cuid())
+  teacherId    String
+  teacher      User        @relation("WaTeacher", fields: [teacherId], references: [id], onDelete: Restrict)
+  studentId    String
+  student      User        @relation("WaStudent", fields: [studentId], references: [id], onDelete: Restrict)
+  direction    WaDirection
+  waMessageId  String?     @unique
+  outMessageId String?
+  content      String
+  status       WaStatus
+  reviewedById String?
+  reviewedBy   User?       @relation("WaReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewedAt   DateTime?   @db.Timestamptz
+  reviewNote   String?
+  sentAt       DateTime    @default(now()) @db.Timestamptz
+
+  @@index([teacherId, studentId, sentAt])
+  @@index([studentId, teacherId, sentAt])
+  @@index([reviewedById])
+}
+
+model PushSubscription {
+  endpoint  String   @id
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  p256dhEnc String
+  authEnc   String
+  createdAt DateTime @default(now()) @db.Timestamptz
+
+  @@index([userId])
+  @@map("push_subscriptions")
+}
+
+model EmailOptout {
+  userId    String   @id
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now()) @db.Timestamptz
+
+  @@map("email_optouts")
+}
+
+// ==========================================
+// 6. LEARNING & GROWTH
+// ==========================================
+
+model Resource {
+  id           String               @id @default(cuid())
+  batchId      String
+  batch        Batch                @relation(fields: [batchId], references: [id], onDelete: Cascade)
+  uploadedById String
+  uploadedBy   User                 @relation("ResourceUploader", fields: [uploadedById], references: [id], onDelete: Restrict)
+  type         ResourceType
+  title        String
+  fileUrl      String
+  dueAt        DateTime?            @db.Timestamptz
+  createdAt    DateTime             @default(now()) @db.Timestamptz
+  submissions  HomeworkSubmission[]
+
+  @@index([batchId, createdAt])
+  @@index([uploadedById])
+}
+
+model HomeworkSubmission {
+  id          String    @id @default(cuid())
+  resourceId  String
+  resource    Resource  @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  studentId   String
+  student     User      @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  answer      String?
+  fileUrl     String?
+  submittedAt DateTime  @default(now()) @db.Timestamptz
+  marks       Int?
+  maxMarks    Int?
+  comment     String?
+  markedAt    DateTime? @db.Timestamptz
+
+  @@unique([resourceId, studentId])
+  @@index([studentId])
+  @@map("homework_submissions")
+}
+
 model Quiz {
   id          String        @id @default(cuid())
   batchId     String
@@ -817,65 +809,38 @@ model Quiz {
   title       String
   questions   Json
   createdById String
-  createdBy   User          @relation(fields: [createdById], references: [id], onDelete: Cascade)
-  createdAt   DateTime      @default(now())
+  createdBy   User          @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt   DateTime      @default(now()) @db.Timestamptz
   attempts    QuizAttempt[]
 
   @@index([batchId, createdAt])
+  @@index([createdById])
   @@map("quizzes")
 }
 
-// A student's one attempt: the option picked per question, and the score at submission.
 model QuizAttempt {
   id        String   @id @default(cuid())
   quizId    String
   quiz      Quiz     @relation(fields: [quizId], references: [id], onDelete: Cascade)
   studentId String
-  student   User     @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  student   User     @relation(fields: [studentId], references: [id], onDelete: Restrict)
   answers   Int[]
   score     Int
   total     Int
-  createdAt DateTime @default(now())
+  createdAt DateTime @default(now()) @db.Timestamptz
 
   @@unique([quizId, studentId])
+  @@index([studentId])
   @@map("quiz_attempts")
 }
 
-// An extra reminder (lib/class-alerts.ts) sent for a class at a time; a moved class gets them again.
-model ClassAlertSent {
-  classId String
-  class   Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
-  kind    String // 30m (email), wa-30m (WhatsApp); older rows 4h, 1h, 10m, wa-4h, wa-1h, wa-10m
-  at      DateTime // the class time it was for
-  sentAt  DateTime @default(now())
-
-  @@id([classId, kind, at])
-  @@map("class_alerts_sent")
-}
-
-// Who changed what (lib/activity.ts): kind is class, payment, reschedule, payout, holiday or leave.
-model ActivityLog {
-  id        String   @id @default(cuid())
-  actorId   String?
-  actor     User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
-  kind      String
-  text      String
-  createdAt DateTime @default(now())
-
-  @@index([createdAt])
-  @@map("activity_log")
-}
-
-// Self-paced courses (lib/course-actions.ts): admin's YouTube lessons in order. price (rupees) is
-// shown on the public /courses page only when admin sets it.
 model Course {
   id          String         @id @default(cuid())
   title       String
   description String?
   price       Int?
-  bundle      String? // courses with the same bundle name are shown together on /courses
   published   Boolean        @default(false)
-  createdAt   DateTime       @default(now())
+  createdAt   DateTime       @default(now()) @db.Timestamptz
   lessons     CourseLesson[]
 
   @@map("courses")
@@ -887,342 +852,51 @@ model CourseLesson {
   course    Course           @relation(fields: [courseId], references: [id], onDelete: Cascade)
   position  Int
   title     String
-  videoId   String // YouTube
+  videoId   String
   notes     String?
-  createdAt DateTime         @default(now())
+  createdAt DateTime         @default(now()) @db.Timestamptz
   progress  CourseProgress[]
 
-  @@index([courseId, position])
+  @@unique([courseId, position])
   @@map("course_lessons")
 }
 
-// A student ticked a lesson as done.
 model CourseProgress {
   lessonId  String
   lesson    CourseLesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
   studentId String
   student   User         @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  doneAt    DateTime     @default(now())
+  doneAt    DateTime     @default(now()) @db.Timestamptz
 
   @@id([lessonId, studentId])
+  @@index([studentId])
   @@map("course_progress")
 }
 
-// A demo asked for on the public /book page (lib/demo-request-actions.ts). Not a DemoClass: admin
-// books that from it, so nothing reaches the relay until then. status is NEW or DONE.
-model DemoRequest {
-  id          String    @id @default(cuid())
-  studentName String
-  phone       String
-  email       String?
-  grade       String?
-  note        String?
-  slot        DateTime?
-  status      String    @default("NEW")
-  createdAt   DateTime  @default(now())
-
-  @@index([status, createdAt])
-  @@map("demo_requests")
-}
-
-// Extra details a student (or parent) fills in on their profile; admin sees them on Students.
-// Its own table so the User table is untouched.
-model StudentDetails {
-  studentId  String   @id
-  student    User     @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  school     String?
-  grade      String?
-  board      String?
-  parentName String?
-  updatedAt  DateTime @default(now()) @updatedAt
-
-  @@map("student_details")
-}
-
-// Batch discussion board (components/batch-discussion.tsx): a post, or a reply (parentId) to one.
-// In the app only; nothing goes through the WhatsApp relay.
 model BatchPost {
   id        String      @id @default(cuid())
   batchId   String
   batch     Batch       @relation(fields: [batchId], references: [id], onDelete: Cascade)
   authorId  String
-  author    User        @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  author    User        @relation(fields: [authorId], references: [id], onDelete: Restrict)
   parentId  String?
   parent    BatchPost?  @relation("Replies", fields: [parentId], references: [id], onDelete: Cascade)
   replies   BatchPost[] @relation("Replies")
   body      String
   pinned    Boolean     @default(false)
-  createdAt DateTime    @default(now())
+  createdAt DateTime    @default(now()) @db.Timestamptz
   poll      PostPoll?
 
   @@index([batchId, createdAt])
+  @@index([parentId])
+  @@index([authorId])
   @@map("batch_posts")
 }
 
-// Welcome checklist (components/onboarding-card.tsx): admin's steps for STUDENT or TEACHER, shown on
-// their dashboard until each is ticked.
-model OnboardingStep {
-  id        String           @id @default(cuid())
-  role      String // STUDENT or TEACHER
-  text      String
-  position  Int
-  createdAt DateTime         @default(now())
-  done      OnboardingDone[]
-
-  @@index([role, position])
-  @@map("onboarding_steps")
-}
-
-model OnboardingDone {
-  stepId String
-  step   OnboardingStep @relation(fields: [stepId], references: [id], onDelete: Cascade)
-  userId String
-  user   User           @relation(fields: [userId], references: [id], onDelete: Cascade)
-  doneAt DateTime       @default(now())
-
-  @@id([stepId, userId])
-  @@map("onboarding_done")
-}
-
-// The student agreement (fees, attendance, refunds) admin writes; each save is a new version and
-// students agree to the latest one on their dashboard (components/agreement-card.tsx).
-model Agreement {
-  id          String                @id @default(cuid())
-  body        String
-  audience    String                @default("STUDENT") // STUDENT or TEACHER
-  createdAt   DateTime              @default(now())
-  acceptances AgreementAcceptance[]
-
-  @@index([createdAt])
-  @@map("agreements")
-}
-
-model AgreementAcceptance {
-  agreementId String
-  agreement   Agreement @relation(fields: [agreementId], references: [id], onDelete: Cascade)
-  userId      String
-  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  acceptedAt  DateTime  @default(now())
-
-  @@id([agreementId, userId])
-  @@map("agreement_acceptances")
-}
-
-// A prepaid pack of classes admin adds to a student (lib/credits.ts). Every class of the student's
-// batches that ends after their first pack uses one. lowAlertedAt: admin was emailed the balance
-// is low (on the newest pack, so a new pack alerts again).
-model CreditPack {
-  id           String    @id @default(cuid())
-  studentId    String
-  student      User      @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  classes      Int
-  note         String?
-  lowAlertedAt DateTime?
-  createdAt    DateTime  @default(now())
-
-  @@index([studentId, createdAt])
-  @@map("credit_packs")
-}
-
-// Turned off the extra class reminder emails (api/cron/class-alerts); the usual 30-minute one still goes.
-model EmailOptout {
-  userId    String   @id
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  createdAt DateTime @default(now())
-
-  @@map("email_optouts")
-}
-
-// A reminder email for an unpaid fee request (lib/fee-reminders.ts), sent by the class-alerts cron.
-model PaymentReminder {
-  id        String   @id @default(cuid())
-  paymentId String
-  payment   Payment  @relation(fields: [paymentId], references: [id], onDelete: Cascade)
-  sentAt    DateTime @default(now())
-
-  @@index([paymentId])
-  @@map("payment_reminders")
-}
-
-// A second teacher on a batch (lib/co-teacher.ts): sees it, takes attendance, writes class notes and
-// posts in its discussion. Doubts, uploads, quizzes and payouts stay with the batch's own teacher.
-model BatchCoTeacher {
-  batchId   String
-  batch     Batch    @relation(fields: [batchId], references: [id], onDelete: Cascade)
-  teacherId String
-  teacher   User     @relation(fields: [teacherId], references: [id], onDelete: Cascade)
-  createdAt DateTime @default(now())
-
-  @@id([batchId, teacherId])
-  @@index([teacherId])
-  @@map("batch_co_teachers")
-}
-
-// A student's answer to an ASSIGNMENT resource (text and/or a file), and the teacher's marks.
-// The student can resubmit until it's marked.
-model HomeworkSubmission {
-  id          String    @id @default(cuid())
-  resourceId  String
-  resource    Resource  @relation(fields: [resourceId], references: [id], onDelete: Cascade)
-  studentId   String
-  student     User      @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  answer      String?
-  fileUrl     String?
-  submittedAt DateTime  @default(now())
-  marks       Int?
-  maxMarks    Int?
-  comment     String?
-  markedAt    DateTime?
-
-  @@unique([resourceId, studentId])
-  @@map("homework_submissions")
-}
-
-// The Sunday "your child's week" email (lib/weekly-digest.ts), once per student per week
-// (week = the Monday it started, "2026-11-09").
-model WeeklyDigest {
-  studentId String
-  student   User     @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  week      String
-  sentAt    DateTime @default(now())
-
-  @@id([studentId, week])
-  @@map("weekly_digests")
-}
-
-// AI revision cards (lib/revision-cards.ts) made by the class-alerts cron from a class's notes;
-// fromText is the "covered" text they were made from, so edited notes get new cards.
-model RevisionCards {
-  classId   String   @id
-  class     Class    @relation(fields: [classId], references: [id], onDelete: Cascade)
-  cards     Json // [{ q, a }]
-  fromText  String
-  createdAt DateTime @default(now())
-
-  @@map("revision_cards")
-}
-
-// A student asks for an extra class in their 1:1 batch at one of their teacher's free times
-// (lib/extra-class-actions.ts); the batch's teacher or admin approves, which adds a one-off class.
-// status: PENDING, APPROVED or DECLINED.
-model ClassBooking {
-  id        String   @id @default(cuid())
-  batchId   String
-  batch     Batch    @relation(fields: [batchId], references: [id], onDelete: Cascade)
-  studentId String
-  student   User     @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  at        DateTime
-  note      String?
-  status    String   @default("PENDING")
-  createdAt DateTime @default(now())
-
-  @@index([status, at])
-  @@map("class_bookings")
-}
-
-// An in-person class (admin batch page): its address replaces the Meet link on the site and in the
-// extra reminder emails. The relay's WhatsApp reminder doesn't know it: admin turns those off for the batch.
-model ClassLocation {
-  classId String @id
-  class   Class  @relation(fields: [classId], references: [id], onDelete: Cascade)
-  address String
-
-  @@map("class_locations")
-}
-
-// A discount on a fee request (lib/discount.ts): the amount before it and how it was given ("10%"
-// or "₹500"). Payment.amount is what's due after the discount.
-model PaymentDiscount {
-  paymentId String  @id
-  payment   Payment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
-  original  Decimal @db.Decimal(10, 2)
-  label     String
-  reason    String?
-
-  @@map("payment_discounts")
-}
-
-// When a fee request is due (the day, as IST midnight). Fee reminders start the day after it.
-model PaymentDueDate {
-  paymentId String   @id
-  payment   Payment  @relation(fields: [paymentId], references: [id], onDelete: Cascade)
-  dueAt     DateTime
-
-  @@map("payment_due_dates")
-}
-
-// Siblings: students with the same familyId (lib/family.ts). Each child keeps their own login; each
-// one's Family page shows the others' classes and fees, for parents with more than one child.
-model FamilyMember {
-  studentId String   @id
-  familyId  String
-  createdAt DateTime @default(now())
-
-  @@index([familyId])
-  @@map("family_members")
-}
-
-// OMR tests (lib/omr.ts): a question paper link, the answer key, a time limit and marks. Students
-// fill a bubble sheet once; startedAt is when they opened it, so the timer survives a reload.
-model OmrTest {
-  id          String       @id @default(cuid())
-  batchId     String
-  title       String
-  paperUrl    String
-  key         Json // KeyItem[]
-  minutes     Int
-  plus        Int
-  minus       Int
-  createdById String
-  createdAt   DateTime     @default(now())
-  attempts    OmrAttempt[]
-
-  @@index([batchId])
-  @@map("omr_tests")
-}
-
-model OmrAttempt {
-  id          String    @id @default(cuid())
-  testId      String
-  test        OmrTest   @relation(fields: [testId], references: [id], onDelete: Cascade)
-  studentId   String
-  answers     Json? // string[] once submitted
-  score       Int?
-  total       Int?
-  late        Boolean   @default(false)
-  startedAt   DateTime  @default(now())
-  submittedAt DateTime?
-
-  @@unique([testId, studentId])
-  @@map("omr_attempts")
-}
-
-// AI drafts of last month's progress reports, made by the class-alerts cron in the first days of a
-// month (lib/report-drafts.ts). Admin edits and sends them on Admin → Reports.
-model ReportDraft {
-  studentId String
-  month     String // "2026-10", IST
-  body      String
-  createdAt DateTime @default(now())
-
-  @@id([studentId, month])
-  @@map("report_drafts")
-}
-
-// Admin's private note on a student (Admin → Students). Students and teachers never see it.
-model StudentNote {
-  studentId String   @id
-  body      String
-  updatedAt DateTime @updatedAt
-
-  @@map("student_notes")
-}
-
-// A poll on a batch discussion post (the post's body is the question). One vote per person.
 model PostPoll {
   postId  String     @id
   post    BatchPost  @relation(fields: [postId], references: [id], onDelete: Cascade)
-  options Json // string[], 2 to 4
+  options Json
   votes   PollVote[]
 
   @@map("post_polls")
@@ -1232,105 +906,224 @@ model PollVote {
   postId    String
   poll      PostPoll @relation(fields: [postId], references: [postId], onDelete: Cascade)
   userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   option    Int
-  createdAt DateTime @default(now())
+  createdAt DateTime @default(now()) @db.Timestamptz
 
   @@id([postId, userId])
+  @@index([userId])
   @@map("poll_votes")
 }
 
-// A class's AI analysis, and what it was made from: Gemini notes the teacher pasted (lines), or the
-// teacher's voice (class_audio). Matched to the class by id only (no relation on Class).
-// prisma/sql/2026-11-14-class-transcripts.sql.
-model ClassTranscript {
-  classId    String    @id
-  teacherId  String
-  lines      Json // [{ s: "Notes", t: "the pasted notes" }]; [] for voice; older rows: Meet captions
-  analysis   Json?
-  analysedAt DateTime?
-  updatedAt  DateTime  @default(now()) @updatedAt
+// ==========================================
+// 7. PLATFORM (OUTBOX, WEBHOOKS, LEADS, AUDIT)
+// ==========================================
 
-  @@map("class_transcripts")
+model Outbox {
+  id          String    @id @default(uuid()) @db.Uuid
+  eventType   String
+  payload     Json
+  createdAt   DateTime  @default(now()) @db.Timestamptz
+  publishedAt DateTime? @db.Timestamptz
+
+  @@index([createdAt])
+  @@map("outbox")
 }
 
-// The teacher's microphone in a class (AlmaED Meet notes extension), in 1-minute pieces, kept only
-// until the class's AI report is written. prisma/sql/2026-11-20-class-audio.sql.
-model ClassAudio {
-  classId   String
-  startedAt DateTime // when this piece began: orders the pieces, and a re-sent piece replaces itself
-  audio     Bytes // webm (Opus)
-  createdAt DateTime @default(now())
+model WebhookEvent {
+  provider   String
+  eventId    String
+  receivedAt DateTime @default(now()) @db.Timestamptz
 
-  @@id([classId, startedAt])
-  @@map("class_audio")
+  @@id([provider, eventId])
+  @@map("webhook_event")
 }
 
-// Admin → Leads: what admin did about a demo request or free-trial sign-up (id "demo:…" / "trial:…").
-// No relations, so no other table changes. prisma/sql/2026-11-16-lead-followups.sql.
-model LeadFollowUp {
-  id         String   @id
-  status     String   @default("NEW") // NEW, CONTACTED, JOINED, NOT_INTERESTED
-  followUpOn String? // YYYY-MM-DD, IST
-  note       String?
-  updatedAt  DateTime @updatedAt
+model AppSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt @db.Timestamptz
 
-  @@map("lead_followups")
+  @@map("app_settings")
 }
 
-// Wrong passwords per email, for the login lockout (src/lib/login-limit.ts).
-// prisma/sql/2026-11-17-login-attempts.sql. No relations, so User is unchanged.
-model LoginAttempt {
-  id    String   @id @default(cuid())
-  email String
-  at    DateTime @default(now())
+model AuditLog {
+  id         String   @id @default(cuid())
+  actorId    String?
+  actor      User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  kind       String
+  entityType String?
+  entityId   String?
+  ipHash     String?
+  metadata   Json?
+  text       String?
+  createdAt  DateTime @default(now()) @db.Timestamptz
 
-  @@index([email, at])
-  @@map("login_attempts")
+  @@index([createdAt])
+  @@index([entityType, entityId])
+  @@map("audit_log")
 }
 
-// Subjects a teacher teaches (Admin → Teachers → a teacher), for finding a free teacher by subject.
-// prisma/sql/2026-11-17-teacher-subjects.sql. No relation, so User is unchanged.
-model TeacherSubject {
-  teacherId String
-  subject   String
+model DemoRequest {
+  id              String     @id @default(cuid())
+  studentName     String
+  phone           String
+  email           String?
+  grade           String?
+  slot            DateTime?  @db.Timestamptz
+  note            String?
+  consentAt       DateTime?  @db.Timestamptz
+  source          String?
+  convertedUserId String?
+  status          DemoStatus @default(NEW)
+  createdAt       DateTime   @default(now()) @db.Timestamptz
 
-  @@id([teacherId, subject])
-  @@map("teacher_subjects")
+  @@index([status, createdAt])
+  @@map("demo_requests")
 }
 
-// Booking links (Admin → Demo classes): public booking pages, each with its own title, length and
-// host teachers (empty = any teacher). prisma/sql/2026-11-17-booking-links.sql.
-model BookingLink {
-  id          String   @id @default(cuid())
-  slug        String   @unique
-  title       String
-  description String?
-  minutes     Int      @default(30)
-  teacherIds  String[] @default([])
-  active      Boolean  @default(true)
-  createdAt   DateTime @default(now())
+// ==========================================
+// 8. AI CLASSES (SELF-PACED TUTOR & MASTERY)
+// ==========================================
+// Note: `lessonId` and `conceptId` reference code-defined lessons in src/modules/ai-classes/curriculum.ts.
 
-  @@map("booking_links")
+model AiClassSession {
+  id        String        @id @default(cuid())
+  studentId String
+  student   User          @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  lessonId  String
+  startedAt DateTime      @default(now()) @db.Timestamptz
+  endedAt   DateTime?     @db.Timestamptz
+  turns     AiClassTurn[]
+
+  @@index([studentId, startedAt])
+  @@map("ai_class_sessions")
 }
 
-// Which booking link a website request came through, and the host teacher it was given to.
-model BookingLinkRequest {
-  requestId String  @id
-  linkId    String
-  teacherId String?
+model AiClassTurn {
+  id            String         @id @default(cuid())
+  sessionId     String
+  session       AiClassSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  studentId     String
+  student       User           @relation("AiTurnStudent", fields: [studentId], references: [id], onDelete: Restrict)
+  beatId        String
+  question      String
+  answer        String
+  flagged       Boolean        @default(false)
+  reason        String?
+  tokens        Int?
+  model         String?
+  promptVersion String?
+  reviewedById  String?
+  reviewedBy    User?          @relation("AiTurnReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  reviewedAt    DateTime?      @db.Timestamptz
+  reviewNote    String?
+  expiresAt     DateTime?      @db.Timestamptz
+  createdAt     DateTime       @default(now()) @db.Timestamptz
 
-  @@map("booking_link_requests")
+  @@index([studentId, createdAt])
+  @@index([flagged, createdAt])
+  @@index([reviewedById])
+  @@map("ai_class_turns")
 }
 
-// Push notifications (lib/push.ts): one row per browser or phone a user turned them on in.
-// prisma/sql/2026-11-21-push-subscriptions.sql.
-model PushSubscription {
-  endpoint  String   @id
-  userId    String
-  p256dh    String
-  auth      String
-  createdAt DateTime @default(now())
+model AiClassProgress {
+  id         String   @id @default(cuid())
+  studentId  String
+  student    User     @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  lessonId   String
+  lastBeatId String
+  checks     Json     @default("{}")
+  updatedAt  DateTime @updatedAt @db.Timestamptz
 
-  @@index([userId])
-  @@map("push_subscriptions")
+  @@unique([studentId, lessonId])
+  @@map("ai_class_progress")
+}
+
+model AiClassAttempt {
+  id             String    @id @default(cuid())
+  studentId      String
+  student        User      @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  lessonId       String
+  questionId     String
+  conceptId      String
+  attempts       Int       @default(0)
+  hintLevel      Int       @default(0)
+  solved         Boolean   @default(false)
+  revealed       Boolean   @default(false)
+  misconceptions String[]  @default([])
+  answers        String[]  @default([])
+  expiresAt      DateTime? @db.Timestamptz
+  startedAt      DateTime  @default(now()) @db.Timestamptz
+  finishedAt     DateTime? @db.Timestamptz
+
+  @@index([studentId, startedAt])
+  @@index([conceptId, finishedAt])
+  @@map("ai_class_attempts")
+}
+
+model AiClassMastery {
+  id        String   @id @default(cuid())
+  studentId String
+  student   User     @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  lessonId  String
+  conceptId String
+  p         Float
+  updatedAt DateTime @updatedAt @db.Timestamptz
+
+  @@unique([studentId, lessonId, conceptId])
+  @@map("ai_class_mastery")
+}
+
+model AiClassCohort {
+  id        String                @id @default(cuid())
+  name      String
+  enabled   Boolean               @default(false)
+  createdAt DateTime              @default(now()) @db.Timestamptz
+  members   AiClassCohortMember[]
+
+  @@map("ai_class_cohorts")
+}
+
+model AiClassCohortMember {
+  id        String        @id @default(cuid())
+  cohortId  String
+  cohort    AiClassCohort @relation(fields: [cohortId], references: [id], onDelete: Cascade)
+  studentId String
+  student   User          @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  addedAt   DateTime      @default(now()) @db.Timestamptz
+
+  @@unique([cohortId, studentId])
+  @@index([studentId])
+  @@map("ai_class_cohort_members")
+}
+
+model AiClassSeatRequest {
+  id        String              @id @default(cuid())
+  studentId String
+  student   User                @relation(fields: [studentId], references: [id], onDelete: Restrict)
+  note      String?
+  status    AiSeatRequestStatus @default(PENDING)
+  createdAt DateTime            @default(now()) @db.Timestamptz
+  decidedAt DateTime?           @db.Timestamptz
+
+  @@index([status, createdAt])
+  @@map("ai_class_seat_requests")
+}
+
+model AiClassSummary {
+  id           String          @id @default(cuid())
+  studentId    String
+  student      User            @relation("AiSummaryStudent", fields: [studentId], references: [id], onDelete: Restrict)
+  weekStart    DateTime        @db.Timestamptz
+  text         String
+  status       AiSummaryStatus @default(DRAFT)
+  approvedById String?
+  approvedBy   User?           @relation("AiSummaryApprover", fields: [approvedById], references: [id], onDelete: SetNull)
+  approvedAt   DateTime?       @db.Timestamptz
+  createdAt    DateTime        @default(now()) @db.Timestamptz
+
+  @@unique([studentId, weekStart])
+  @@index([approvedById])
+  @@map("ai_class_summaries")
 }
