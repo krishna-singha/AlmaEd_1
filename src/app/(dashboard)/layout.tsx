@@ -1,31 +1,39 @@
-import { auth } from '@/lib/auth';
-import { prisma } from '@/lib/prisma';
+import type { ReactNode } from 'react';
+import { redirect } from 'next/navigation';
+import { auth, signOut } from '@/modules/identity/auth';
+import { prisma } from '@/modules/platform/prisma';
 import { DashboardShell } from '@/components/dashboard-shell';
-import { aiClassesEnabled } from '@/lib/ai-classes/flag';
-import { cookies } from 'next/headers';
-import { adminWorkspace } from '@/lib/workspace';
 
-export default async function DashboardLayout({ children }: { children: React.ReactNode }) {
+export const dynamic = 'force-dynamic';
+
+export default async function DashboardLayout({ children }: { children: ReactNode }) {
   const session = await auth();
-  const me = session?.user?.id
-    ? await prisma.user.findUnique({ where: { id: session.user.id }, select: { image: true, trialEndsAt: true } })
-    : null;
-  // Admin's bell: requests to move a class or add an extra class still waiting (Admin → Reschedules).
-  const requests =
-    session?.user?.role === 'ADMIN'
-      ? (await Promise.all([prisma.rescheduleRequest.count({ where: { status: 'PENDING' } }), prisma.classBooking.count({ where: { status: 'PENDING' } })])).reduce((a, b) => a + b, 0)
-      : 0;
+  if (!session?.user) redirect('/login');
+
+  const [dbUser, pendingRequests] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id: session.user.id },
+      select: { name: true },
+    }),
+    session.user.role === 'ADMIN'
+      ? prisma.rescheduleRequest.count({ where: { status: 'PENDING' } })
+      : Promise.resolve(0),
+  ]);
+
+  const displayName = dbUser?.name ?? session.user.name;
+
+  async function handleSignOut() {
+    'use server';
+    await signOut({ redirectTo: '/login' });
+  }
 
   return (
     <DashboardShell
-      name={session?.user?.name ?? ''}
-      image={me?.image}
-      role={session?.user?.role ?? 'STUDENT'}
-      aiGeneral={aiClassesEnabled()}
-      trialEndsAt={me?.trialEndsAt?.toISOString() ?? null}
-      dark={cookies().get('theme')?.value === 'dark'}
-      requests={requests}
-      workspace={session?.user?.role === 'ADMIN' ? adminWorkspace() : 'main'}
+      userId={session.user.id}
+      name={displayName}
+      role={session.user.role}
+      pendingRequests={pendingRequests}
+      onSignOut={handleSignOut}
     >
       {children}
     </DashboardShell>

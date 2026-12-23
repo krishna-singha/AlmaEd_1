@@ -1,100 +1,145 @@
 import Link from 'next/link';
-import { notFound } from 'next/navigation';
-import { auth } from '@/lib/auth';
-import { prisma } from '@/lib/prisma';
-import { toggleLessonDone } from '@/lib/course-actions';
-import { dripKey, lessonLocks } from '@/lib/course';
-import { formatIstDayLabel } from '@/lib/ist';
+import { notFound, redirect } from 'next/navigation';
+import { revalidatePath } from 'next/cache';
+import { auth } from '@/modules/identity/auth';
+import { requireRole } from '@/modules/identity/guards';
+import { prisma } from '@/modules/platform/prisma';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardContent } from '@/components/ui/card';
-import { SubmitButton } from '@/components/form';
-import { cn } from '@/components/ui/cn';
-import { CheckIcon, ClockIcon } from '@/components/ui/icons';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 
-// One course: the chosen lesson's video (default: the first open one not done), and the lesson list.
-// With drip on (Admin → Courses → a course), later lessons open one by one.
-export default async function StudentCoursePage({ params, searchParams }: { params: { id: string }; searchParams: { lesson?: string } }) {
-  const studentId = (await auth())!.user.id;
+function isExternalUrl(value: string): boolean {
+  return value.startsWith('http://') || value.startsWith('https://');
+}
+
+export default async function StudentCourseDetailPage({
+  params,
+}: {
+  params: Promise<{ id: string }>;
+}) {
+  const session = await auth();
+  if (!session?.user?.id) redirect('/login');
+
+  const { id } = await params;
+
   const course = await prisma.course.findFirst({
-    where: { id: params.id, published: true },
-    include: { lessons: { orderBy: { position: 'asc' }, include: { progress: { where: { studentId }, select: { doneAt: true } } } } },
+    where: { id, published: true },
+    include: {
+      lessons: {
+        include: {
+          progress: { where: { studentId: session.user.id }, select: { doneAt: true } },
+        },
+        orderBy: { position: 'asc' },
+      },
+    },
   });
+
   if (!course) notFound();
-  const drip = (await prisma.appSetting.findUnique({ where: { key: dripKey(course.id) } }))?.value;
-  const locks = lessonLocks(course.lessons.map((l) => ({ doneAt: l.progress[0]?.doneAt ?? null })), drip == null ? null : Number(drip));
-  const lessons = course.lessons.map((l, i) => ({ ...l, n: i + 1, done: l.progress.length > 0, lock: locks[i] }));
-  const open = lessons.filter((l) => !l.lock);
-  const opensOn = (d: Date) => {
-    const day = formatIstDayLabel(d);
-    return day === 'Today' || day === 'Tomorrow' ? day.toLowerCase() : `on ${day}`;
-  };
-  const current = open.find((l) => l.id === searchParams.lesson) ?? open.find((l) => !l.done) ?? open[0];
+
+  const total = course.lessons.length;
+  const completed = course.lessons.filter((l) => l.progress.length > 0).length;
+  const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+
+  async function toggleLessonDone(formData: FormData) {
+    'use server';
+    const actor = await requireRole('STUDENT');
+    const lessonId = String(formData.get('lessonId') ?? '');
+    const markDone = String(formData.get('done') ?? '') === 'true';
+    if (!lessonId) return;
+
+    if (markDone) {
+      await prisma.courseProgress.upsert({
+        where: { lessonId_studentId: { lessonId, studentId: actor.id } },
+        update: {},
+        create: { lessonId, studentId: actor.id },
+      });
+    } else {
+      await prisma.courseProgress.deleteMany({
+        where: { lessonId, studentId: actor.id },
+      });
+    }
+    revalidatePath(`/student/courses/${id}`);
+  }
 
   return (
-    <div className="flex max-w-4xl flex-col gap-4">
-      <PageHeader title={course.title} description={course.description ?? undefined} />
-      {lessons.length > 0 && lessons.every((l) => l.done) && (
-        <Link href={`/certificate/${course.id}`} className="flex items-center justify-between gap-3 rounded-md border border-success-line bg-success-soft px-4 py-3 text-sm text-success">
-          <span>You finished every lesson. Your certificate is ready.</span>
-          <span className="font-medium">View certificate →</span>
-        </Link>
-      )}
-      {current ? (
-        <div className="grid gap-4 lg:grid-cols-[1fr_16rem]">
+    <div className="space-y-6">
+      <PageHeader
+        title={course.title}
+        description={course.description ?? 'Course lessons'}
+        action={
+          <Link
+            href="/student/courses"
+            className="inline-flex h-8 items-center rounded-md border border-line bg-surface px-3 text-xs font-medium text-ink hover:bg-surface-muted"
+          >
+            All courses
+          </Link>
+        }
+      />
+
+      <Card>
+        <CardContent className="space-y-2 pt-6">
+          <div className="flex items-center justify-between text-xs font-medium">
+            <span className="text-ink-muted">
+              Progress: {completed} of {total} lessons completed
+            </span>
+            <Badge variant={pct === 100 && total > 0 ? 'success' : 'info'}>{pct}%</Badge>
+          </div>
+          <div className="h-2 w-full overflow-hidden rounded-full bg-surface-muted">
+            <div className="h-full rounded-full bg-primary-600 transition-all" style={{ width: `${pct}%` }} />
+          </div>
+        </CardContent>
+      </Card>
+
+      <div className="space-y-3">
+        {course.lessons.map((l) => {
+          const isDone = l.progress.length > 0;
+          return (
+            <Card key={l.id}>
+              <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-2">
+                <CardTitle className="text-base">
+                  {l.position}. {l.title}
+                </CardTitle>
+                <div className="flex items-center gap-2">
+                  <Badge variant={isDone ? 'success' : 'neutral'}>
+                    {isDone ? 'Completed' : 'Pending'}
+                  </Badge>
+                  <form action={toggleLessonDone}>
+                    <input type="hidden" name="lessonId" value={l.id} />
+                    <input type="hidden" name="done" value={isDone ? 'false' : 'true'} />
+                    <Button type="submit" size="sm" variant={isDone ? 'ghost' : 'secondary'}>
+                      {isDone ? 'Undo' : 'Mark complete'}
+                    </Button>
+                  </form>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-2 text-xs text-ink-muted">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span>
+                    Video: <span className="font-mono text-ink">{l.videoId}</span>
+                  </span>
+                  {isExternalUrl(l.videoId) && (
+                    <a
+                      href={l.videoId}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="font-medium text-primary-600 hover:underline"
+                    >
+                      Watch video →
+                    </a>
+                  )}
+                </div>
+                {l.notes && <p>{l.notes}</p>}
+              </CardContent>
+            </Card>
+          );
+        })}
+        {course.lessons.length === 0 && (
           <Card>
-            <CardContent className="flex flex-col gap-3 pt-4">
-              <div className="aspect-video overflow-hidden rounded-md bg-ink">
-                <iframe
-                  src={`https://www.youtube-nocookie.com/embed/${current.videoId}?rel=0`}
-                  title={current.title}
-                  allow="accelerometer; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-                  allowFullScreen
-                  className="h-full w-full"
-                />
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="font-semibold text-ink">
-                  {current.n}. {current.title}
-                </h2>
-                <form action={toggleLessonDone}>
-                  <input type="hidden" name="lessonId" value={current.id} />
-                  <SubmitButton>{current.done ? 'Mark not done' : 'Mark as done'}</SubmitButton>
-                </form>
-              </div>
-              {current.notes && <p className="whitespace-pre-line text-sm text-ink-muted">{current.notes}</p>}
-            </CardContent>
+            <CardContent className="pt-6 text-sm text-ink-muted">No lessons in this course yet.</CardContent>
           </Card>
-          <Card>
-            <CardContent className="pt-2">
-              <ol className="flex flex-col divide-y divide-line text-sm">
-                {lessons.map((l) => (
-                  <li key={l.id}>
-                    {l.lock ? (
-                      <p className="flex items-center gap-2 py-2.5 text-ink-subtle">
-                        <ClockIcon className="h-4 w-4 shrink-0" />
-                        <span>
-                          {l.title}
-                          <span className="block text-xs">{l.lock === 'after' ? `Opens when lesson ${l.n - 1} is done` : `Opens ${opensOn(l.lock)}`}</span>
-                        </span>
-                      </p>
-                    ) : (
-                      <Link
-                        href={`/student/courses/${course.id}?lesson=${l.id}`}
-                        className={cn('flex items-center gap-2 py-2.5 hover:text-primary-600', l.id === current.id ? 'font-semibold text-primary-600' : 'text-ink')}
-                      >
-                        {l.done ? <CheckIcon className="h-4 w-4 shrink-0 text-success" /> : <span className="w-4 shrink-0 text-center text-xs text-ink-subtle">{l.n}</span>}
-                        {l.title}
-                      </Link>
-                    )}
-                  </li>
-                ))}
-              </ol>
-            </CardContent>
-          </Card>
-        </div>
-      ) : (
-        <p className="text-sm text-ink-muted">No lessons yet.</p>
-      )}
+        )}
+      </div>
     </div>
   );
 }

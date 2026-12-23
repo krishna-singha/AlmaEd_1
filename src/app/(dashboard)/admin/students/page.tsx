@@ -1,190 +1,297 @@
 import Link from 'next/link';
-import { prisma } from '@/lib/prisma';
-import { getInactiveUserIds } from '@/lib/user-status';
-import { pointWeights, savePointWeights } from '@/lib/leaderboard-points';
-import { ACTIVITY_LABELS } from '@/lib/leaderboard';
+import { revalidatePath } from 'next/cache';
+import { redirect } from 'next/navigation';
+import { Role } from '@prisma/client';
+import { requireRole } from '@/modules/identity/guards';
+import { sendUserInvite } from '@/modules/identity/invite';
+import { prisma } from '@/modules/platform/prisma';
+import { recordAudit } from '@/modules/platform/audit';
+import { InviteBanner } from '@/components/invite-banner';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card } from '@/components/ui/card';
-import { Fold } from '@/components/ui/fold';
-import { Select, SubmitButton } from '@/components/form';
-import { linkSiblings, unlinkSibling } from '@/lib/family-actions';
-import { Table, TableHeader, TableRow, TableHead, TableBody, TableCell } from '@/components/ui/table';
-import { EmptyState } from '@/components/ui/empty-state';
-import { Avatar } from '@/components/ui/avatar';
-import { buttonVariants } from '@/components/ui/button';
-import { ChevronRightIcon, GraduationCapIcon, PlusIcon } from '@/components/ui/icons';
-import { tableView, type TableParams } from '@/lib/table-view';
-import { SortHead, TablePager, TableSearch } from '@/components/table-controls';
-import { liveBatch } from '@/lib/workspace';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 
-export default async function StudentsPage({ searchParams }: { searchParams: TableParams }) {
-  const allStudents = await prisma.user.findMany({
-    where: { role: 'STUDENT' },
-    orderBy: { createdAt: 'desc' },
-    include: { details: true, _count: { select: { batchMemberships: { where: { batch: liveBatch() } } } } },
-  });
+const inputClass =
+  'h-9 w-full rounded-md border border-line-strong bg-surface px-3 text-sm text-ink placeholder:text-ink-subtle focus:border-primary-600 focus:outline-none';
 
-  const inactiveIds = await getInactiveUserIds(allStudents.map((s) => s.id));
-  const students = allStudents.filter((s) => !inactiveIds.has(s.id));
-  // Families: siblings linked so each child's login shows the others (student Family page).
-  const name = new Map(allStudents.map((s) => [s.id, s.name]));
-  const families = Object.values(
-    Object.groupBy(await prisma.familyMember.findMany({ orderBy: { createdAt: 'asc' } }), (m) => m.familyId),
-  ).map((ms) => ms!.filter((m) => name.has(m.studentId)));
-  const sorted = [...students].sort((a, b) => a.name.localeCompare(b.name));
-  const weights = await pointWeights();
-  // Search, a batch filter, sortable columns and pages (lib/table-view.ts); newest first by default.
-  const path = '/admin/students';
-  const inBatch = (s: (typeof students)[number]) => s._count.batchMemberships > 0;
-  const view = tableView(
-    students.filter((s) => !searchParams.batch || (searchParams.batch === 'yes') === inBatch(s)),
-    searchParams,
-    {
-      search: (s) => [s.name, s.email, ...s.altEmails, s.phone, s.parentPhone, s.waTag].filter(Boolean).join(' '),
-      sorts: { name: (s) => s.name.trim().toLowerCase(), email: (s) => s.email, batches: (s) => s._count.batchMemberships, added: (s) => s.createdAt.getTime() },
-      sort: 'added',
-      dir: 'desc',
-    },
-  );
+export default async function AdminStudentsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ q?: string; invite?: string; email?: string; emailed?: string; error?: string }>;
+}) {
+  const { q, invite, email, emailed, error } = await searchParams;
+  const query = q?.trim();
+
+  const [students, guardians] = await Promise.all([
+    prisma.user.findMany({
+      where: {
+        role: Role.STUDENT,
+        isActive: true,
+        deletedAt: null,
+        ...(query
+          ? {
+              OR: [
+                { name: { contains: query, mode: 'insensitive' } },
+                { email: { contains: query, mode: 'insensitive' } },
+              ],
+            }
+          : {}),
+      },
+      include: {
+        studentGuardians: {
+          include: { guardian: { select: { name: true } } },
+        },
+      },
+      orderBy: { name: 'asc' },
+    }),
+    prisma.user.findMany({
+      where: { role: Role.GUARDIAN, isActive: true, deletedAt: null },
+      select: { id: true, name: true, email: true },
+      orderBy: { name: 'asc' },
+    }),
+  ]);
+
+  const pendingCount = students.filter((s) => !s.passwordHash).length;
+
+  async function addStudent(formData: FormData) {
+    'use server';
+    const actor = await requireRole('ADMIN');
+    const name = String(formData.get('name') ?? '').trim();
+    const userEmail = String(formData.get('email') ?? '').toLowerCase().trim();
+    const phone = String(formData.get('phone') ?? '').trim() || null;
+    const dobRaw = String(formData.get('dateOfBirth') ?? '').trim();
+    const dateOfBirth = dobRaw ? new Date(`${dobRaw}T00:00:00.000Z`) : null;
+    const guardianId = String(formData.get('guardianId') ?? '').trim();
+    const relationship = String(formData.get('relationship') ?? 'Parent').trim() || 'Parent';
+    if (!name || !userEmail) return;
+
+    const existing = await prisma.user.findUnique({
+      where: { email: userEmail },
+      select: { id: true },
+    });
+    if (existing) {
+      redirect(`/admin/students?error=${encodeURIComponent(`An account for ${userEmail} already exists.`)}`);
+    }
+
+    const created = await prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: { name, email: userEmail, phone, role: Role.STUDENT, dateOfBirth, passwordHash: null },
+        select: { id: true, name: true, email: true, role: true, passwordHash: true },
+      });
+      if (guardianId) {
+        await tx.guardianStudent.create({
+          data: {
+            guardianId,
+            studentId: user.id,
+            relationship,
+            isPrimary: true,
+            verifiedAt: new Date(),
+          },
+        });
+      }
+      await recordAudit(tx, actor.id, 'student.created', `Invited student ${userEmail}`);
+      return user;
+    });
+
+    const res = await sendUserInvite(created);
+    revalidatePath('/admin/students');
+    redirect(
+      `/admin/students?invite=${encodeURIComponent(res.inviteUrl)}&email=${encodeURIComponent(created.email)}&emailed=${res.emailed ? '1' : '0'}`,
+    );
+  }
+
+  async function resendInvite(formData: FormData) {
+    'use server';
+    const actor = await requireRole('ADMIN');
+    const userId = String(formData.get('userId') ?? '');
+    if (!userId) return;
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, name: true, email: true, role: true, passwordHash: true },
+    });
+    if (!user) return;
+
+    const res = await sendUserInvite(user);
+    await recordAudit(prisma, actor.id, 'student.invited', `Sent invite link to ${user.email}`);
+    redirect(
+      `/admin/students?invite=${encodeURIComponent(res.inviteUrl)}&email=${encodeURIComponent(user.email)}&emailed=${res.emailed ? '1' : '0'}`,
+    );
+  }
+
+  async function deactivateStudent(formData: FormData) {
+    'use server';
+    const actor = await requireRole('ADMIN');
+    const userId = String(formData.get('userId') ?? '');
+    if (!userId) return;
+    await prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: userId }, data: { isActive: false } });
+      await recordAudit(tx, actor.id, 'student.deactivated', `Deactivated student ${userId}`);
+    });
+    revalidatePath('/admin/students');
+  }
 
   return (
-    <div>
+    <div className="space-y-6">
       <PageHeader
         title="Students"
-        description="Added by admin only. Assign them to a batch from the batch page."
+        description={query ? `Showing results for "${query}"` : 'Invite students via 72-hour set-password email and link guardians.'}
         action={
-          <div className="flex flex-wrap gap-2">
-            <a href="/admin/students/export" className={buttonVariants({ variant: 'secondary', size: 'sm' })}>
-              Download CSV
-            </a>
-            <Link href="/admin/students/new" className={buttonVariants({ size: 'sm' })}>
-              <PlusIcon className="h-4 w-4" />
-              Add student
-            </Link>
-          </div>
+          <form method="GET" className="flex gap-2">
+            <input name="q" defaultValue={query ?? ''} placeholder="Filter name or email…" className={inputClass} />
+            <Button type="submit" variant="secondary" size="sm">Search</Button>
+          </form>
         }
       />
-      <Card>
-        <div className="p-4 sm:p-6">
-          {students.length === 0 ? (
-            <EmptyState
-              icon={<GraduationCapIcon className="h-8 w-8" />}
-              title="No students yet"
-              description="Add a student to get started."
-            />
-          ) : (
-            <>
-              <TableSearch
-                path={path}
-                params={searchParams}
-                placeholder="Search name, email, number or tag"
-                filters={[{ name: 'batch', label: 'Batch', options: [['yes', 'In a batch'], ['no', 'No batch']] }]}
-              />
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <SortHead label="Name" col="name" path={path} params={searchParams} view={view} />
-                    <SortHead label="Email" col="email" path={path} params={searchParams} view={view} />
-                    <TableHead>WhatsApp</TableHead>
-                    <TableHead>Parent number</TableHead>
-                    <TableHead>Tag</TableHead>
-                    <SortHead label="Batches" col="batches" path={path} params={searchParams} view={view} />
-                    <SortHead label="Added" col="added" path={path} params={searchParams} view={view} />
-                    <TableHead>
-                      <span className="sr-only">Open</span>
-                    </TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {view.total === 0 && (
-                    <TableRow>
-                      <TableCell colSpan={8} className="py-8 text-center text-ink-subtle">
-                        No students match.
-                      </TableCell>
-                    </TableRow>
-                  )}
-                  {view.rows.map((student) => (
-                    <TableRow key={student.id}>
-                      <TableCell>
-                        <Link href={`/admin/students/${student.id}`} title={student.name} className="flex max-w-[16rem] items-center gap-3 font-medium text-ink hover:text-primary-600">
-                          <Avatar name={student.name} image={student.image} />
-                          <span className="truncate">{student.name}</span>
-                        </Link>
-                      </TableCell>
-                      <TableCell>
-                        {student.email}
-                        {student.altEmails.length > 0 && <span className="text-ink-subtle"> +{student.altEmails.length}</span>}
-                      </TableCell>
-                      <TableCell>{student.phone ?? '—'}</TableCell>
-                      <TableCell>{student.parentPhone ?? '—'}</TableCell>
-                      <TableCell className="font-mono text-xs font-medium text-ink-muted">{student.waTag ? `#${student.waTag}` : '—'}</TableCell>
-                      <TableCell>{student._count.batchMemberships}</TableCell>
-                      <TableCell className="tabular-nums">{student.createdAt.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric' })}</TableCell>
-                      <TableCell className="text-right">
-                        <Link href={`/admin/students/${student.id}`} aria-label={`Open ${student.name}`} className="inline-flex text-ink-subtle hover:text-ink">
-                          <ChevronRightIcon className="h-4 w-4" />
-                        </Link>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-              <TablePager path={path} params={searchParams} view={view} />
-            </>
-          )}
+
+      {error && (
+        <div className="rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-xs font-medium text-danger">
+          {error}
         </div>
-      </Card>
-      <Fold className="mt-6" title="Leaderboard points" description={<>What each activity is worth on students’ leaderboard. 0 leaves it out; levels go by the total.</>}>
-        <form action={savePointWeights} className="flex flex-wrap items-end gap-3 text-sm">
-          {(Object.keys(ACTIVITY_LABELS) as (keyof typeof ACTIVITY_LABELS)[]).map((k) => (
-            <label key={k} className="flex flex-col gap-1">
-              {ACTIVITY_LABELS[k]}
-              <input
-                name={k}
-                type="number"
-                min={0}
-                max={50}
-                defaultValue={weights[k]}
-                className="h-9 w-24 rounded-md border border-line-strong bg-surface px-2 text-ink focus:border-primary-500 focus:outline-none"
-              />
-            </label>
-          ))}
-          <SubmitButton>Save</SubmitButton>
-        </form>
-      </Fold>
-      <Fold className="mt-6" title="Families" description={<>Link brothers and sisters: each child’s login then shows the others’ classes and fees on a Family page.</>}>
-        <form action={linkSiblings} className="flex flex-wrap items-end gap-3">
-          {(['a', 'b'] as const).map((k) => (
-            <label key={k} className="flex flex-col gap-1">
-              {k === 'a' ? 'Student' : 'Sibling'}
-              <Select name={k} required defaultValue="">
-                <option value="" disabled>
-                  Select
-                </option>
-                {sorted.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
+      )}
+
+      <InviteBanner inviteUrl={invite} email={email} emailed={emailed} />
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <Card>
+          <CardContent>
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Active Students</div>
+            <div className="mt-1.5 text-2xl font-bold text-ink">{students.length}</div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent>
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Pending Invites</div>
+            <div className="mt-1.5 text-2xl font-bold text-warning">{pendingCount}</div>
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Invite Student</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <form action={addStudent} className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <div>
+              <label className="block text-[11px] font-medium text-ink-muted">Student name</label>
+              <input name="name" placeholder="e.g. Aarav Verma" required className={`mt-1 ${inputClass}`} />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-ink-muted">Email</label>
+              <input name="email" type="email" placeholder="student@example.com" required className={`mt-1 ${inputClass}`} />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-ink-muted">Phone (optional)</label>
+              <input name="phone" type="tel" placeholder="+91 98765 43210" className={`mt-1 ${inputClass}`} />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-ink-muted">Link guardian (optional)</label>
+              <select name="guardianId" className={`mt-1 ${inputClass}`}>
+                <option value="">None</option>
+                {guardians.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
                   </option>
                 ))}
-              </Select>
-            </label>
-          ))}
-          <SubmitButton>Link</SubmitButton>
-        </form>
-        {families.filter((f) => f.length > 0).map((f) => (
-          <div key={f[0].familyId} className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
-            {f.map((m) => (
-              <form key={m.studentId} action={unlinkSibling} className="inline-flex items-center gap-1 rounded-full border border-line px-3 py-1">
-                <input type="hidden" name="studentId" value={m.studentId} />
-                <span className="text-ink">{name.get(m.studentId)}</span>
-                <button type="submit" aria-label={`Unlink ${name.get(m.studentId)}`} className="text-ink-subtle hover:text-danger">
-                  ×
-                </button>
-              </form>
-            ))}
-          </div>
-        ))}
-      </Fold>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-ink-muted">Relationship</label>
+              <select name="relationship" defaultValue="Parent" className={`mt-1 ${inputClass}`}>
+                <option value="Parent">Parent</option>
+                <option value="Mother">Mother</option>
+                <option value="Father">Father</option>
+                <option value="Guardian">Guardian</option>
+                <option value="Other">Other</option>
+              </select>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 sm:col-span-2 lg:col-span-6">
+              <label className="inline-flex items-center gap-2 text-xs text-ink-muted">
+                <span>Date of birth (optional; blank = minor):</span>
+                <input
+                  type="date"
+                  name="dateOfBirth"
+                  className="h-8 rounded border border-line-strong bg-surface px-2 text-xs text-ink"
+                />
+              </label>
+              <Button type="submit">Send Invite</Button>
+            </div>
+          </form>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardContent>
+          {students.length === 0 ? (
+            <p className="py-6 text-center text-sm text-ink-subtle">No matching students found.</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Student</TableHead>
+                  <TableHead>Guardian</TableHead>
+                  <TableHead>Password</TableHead>
+                  <TableHead>Invite</TableHead>
+                  <TableHead>Action</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {students.map((s) => (
+                  <TableRow key={s.id}>
+                    <TableCell>
+                      <Link href={`/admin/students/${s.id}`} className="font-medium text-primary-600 hover:underline">
+                        {s.name}
+                      </Link>
+                      <div className="text-xs text-ink-subtle">
+                        {s.email}{s.phone ? ` · ${s.phone}` : ''}
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      {s.studentGuardians.length === 0 ? (
+                        <span className="text-xs text-ink-subtle">None</span>
+                      ) : (
+                        <div className="flex flex-wrap gap-1">
+                          {s.studentGuardians.map((g) => (
+                            <Badge key={g.guardianId} variant={g.verifiedAt ? 'success' : 'warning'}>
+                              {g.guardian.name} ({g.relationship ?? 'Guardian'})
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      {s.passwordHash ? (
+                        <Badge variant="success">Set</Badge>
+                      ) : (
+                        <Badge variant="warning">Pending</Badge>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      <form action={resendInvite}>
+                        <input type="hidden" name="userId" value={s.id} />
+                        <Button type="submit" variant="outline" size="sm">
+                          {s.passwordHash ? 'Reset Link' : 'Resend Invite'}
+                        </Button>
+                      </form>
+                    </TableCell>
+                    <TableCell>
+                      <form action={deactivateStudent}>
+                        <input type="hidden" name="userId" value={s.id} />
+                        <Button type="submit" variant="ghost" size="sm" className="text-danger hover:bg-danger-soft">
+                          Deactivate
+                        </Button>
+                      </form>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }

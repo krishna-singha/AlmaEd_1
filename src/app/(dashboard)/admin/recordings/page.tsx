@@ -1,303 +1,363 @@
-import type { Prisma } from '@prisma/client';
-import { prisma } from '@/lib/prisma';
-import { yt, youtubeChannel, youtubeConfigured } from '@/lib/recordings';
-import { checkRecording, retryRecording, rotateTeacherStream } from './actions';
+import Link from 'next/link';
+import { revalidatePath } from 'next/cache';
+import { requireRole } from '@/modules/identity/guards';
+import { prisma } from '@/modules/platform/prisma';
+import { recordAudit } from '@/modules/platform/audit';
+import { deleteObject, isR2Configured } from '@/modules/platform/storage';
+import {
+  isYouTubeUploadConfigured,
+  uploadStagedRecordingToYouTube,
+} from '@/modules/meetings/youtube-upload';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Fold } from '@/components/ui/fold';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { EmptyState } from '@/components/ui/empty-state';
 import { Badge } from '@/components/ui/badge';
-import { buttonVariants } from '@/components/ui/button';
-import { Input, Select } from '@/components/form';
-import { ConfirmAction } from '@/components/confirm-action';
-import { ClassPlayer, RecordingChip } from '@/components/class-player';
-import { ObsSetup } from '../../teacher/classes/obs-setup';
-import { ExternalLinkIcon, VideoIcon } from '@/components/ui/icons';
-import { formatIst } from '@/lib/ist';
-import { classEnded } from '@/lib/class-status';
-import { tableView, type TableParams } from '@/lib/table-view';
-import { SortHead, TablePager } from '@/components/table-controls';
-import { adminWorkspace, liveBatch } from '@/lib/workspace';
-import { OBS_RECORDING } from '@/lib/recording-switch';
+import { Button, buttonVariants } from '@/components/ui/button';
+import { RecordingPlayer } from '@/components/recording-player';
 
-const STATUSES = ['CREATED', 'LIVE', 'RECORDED', 'MISSING', 'PRIVACY_WARNING'] as const;
-// status, from, to, teacher, youtube, msg; and q, sort, dir, page for the list (lib/table-view.ts).
-type Search = TableParams;
+export const dynamic = 'force-dynamic';
 
-const dateParam = (s?: string) => (s && /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : undefined);
+export default async function AdminRecordingsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ filter?: string; q?: string }>;
+}) {
+  await requireRole('ADMIN');
+  const { filter = 'all', q = '' } = await searchParams;
+  const query = q.trim();
+  const now = new Date();
+  const autoYouTube = isYouTubeUploadConfigured();
+  const r2Ready = isR2Configured();
 
-export default async function AdminRecordingsPage({ searchParams }: { searchParams: Search }) {
-  const status = STATUSES.find((s) => s === searchParams.status);
-  const from = dateParam(searchParams.from);
-  const to = dateParam(searchParams.to);
-  const where: Prisma.ClassRecordingWhereInput = {
-    class: { batch: { workspace: adminWorkspace() } },
-    ...(status && { status }),
-    ...(searchParams.teacher && { teacherId: searchParams.teacher.slice(0, 40) }),
-    ...((from || to) && {
-      scheduledAt: { ...(from && { gte: new Date(`${from}T00:00:00+05:30`) }), ...(to && { lt: new Date(new Date(`${to}T00:00:00+05:30`).getTime() + 864e5) }) },
-    }),
-  };
-
-  const channel = await youtubeChannel();
-  // The cheapest call (1 quota unit) tells whether the saved connection still works.
-  const tokenWorks = channel ? await yt().channelTitle().then(() => true, () => false) : false;
-
-  const [recordings, teachers, streams, unrecordedRaw] = await Promise.all([
-    prisma.classRecording.findMany({
-      where,
-      include: {
-        teacher: { select: { name: true } },
-        class: { select: { id: true, topic: true, batch: { select: { name: true, students: { select: { student: { select: { name: true } } } } } } } },
-      },
-      orderBy: { scheduledAt: 'desc' },
-      take: 1000,
-    }),
-    prisma.user.findMany({ where: { role: 'TEACHER', isActive: true }, select: { id: true, name: true }, orderBy: { name: 'asc' } }),
-    prisma.teacherStream.findMany({ select: { teacherId: true } }),
-    // Online classes of the last 7 days never started with "Start class and recording".
-    prisma.class.findMany({
-      where: {
-        scheduledAt: { gte: new Date(Date.now() - 7 * 864e5), lte: new Date() },
-        status: { in: ['SCHEDULED', 'COMPLETED'] },
-        recording: null,
-        location: null,
-        batch: liveBatch(),
-      },
-      select: { id: true, status: true, scheduledAt: true, batch: { select: { name: true, teacher: { select: { name: true } } } }, takenBy: { select: { name: true } } },
-      orderBy: { scheduledAt: 'desc' },
-    }),
-  ]);
-  const unrecorded = unrecordedRaw.filter((c) => classEnded(c));
-  const streamIds = new Set(streams.map((s) => s.teacherId));
-  const path = '/admin/recordings';
-  const students = (r: (typeof recordings)[number]) => r.class?.batch.students.map((s) => s.student.name).join(', ') ?? '';
-  const view = tableView(recordings, searchParams, {
-    search: (r) => [r.class?.batch.name, r.class?.topic, r.teacher.name, students(r), r.isTest && 'test stream'].filter(Boolean).join(' '),
-    sorts: { class: (r) => (r.class?.batch.name ?? '').trim().toLowerCase(), teacher: (r) => r.teacher.name.trim().toLowerCase(), date: (r) => r.scheduledAt.getTime(), status: (r) => r.status },
-    sort: 'date',
-    dir: 'desc',
+  const classes = await prisma.class.findMany({
+    where: {
+      AND: [
+        {
+          OR: [
+            { driveRecordingUrl: { not: null } },
+            { recordingStagingKey: { not: null } },
+            { status: 'COMPLETED' },
+          ],
+        },
+        ...(query
+          ? [
+              {
+                OR: [
+                  { batch: { name: { contains: query, mode: 'insensitive' as const } } },
+                  { teacher: { name: { contains: query, mode: 'insensitive' as const } } },
+                  { topic: { contains: query, mode: 'insensitive' as const } },
+                ],
+              },
+            ]
+          : []),
+      ],
+    },
+    include: {
+      batch: { select: { id: true, name: true } },
+      teacher: { select: { id: true, name: true } },
+    },
+    orderBy: { scheduledAt: 'desc' },
+    take: 100,
   });
 
+  const publishedCount = classes.filter((c) => Boolean(c.driveRecordingUrl)).length;
+  const stagedCount = classes.filter(
+    (c) =>
+      !c.driveRecordingUrl &&
+      Boolean(c.recordingStagingKey) &&
+      c.recordingStatus !== 'FAILED' &&
+      (!c.recordingStagingExpiresAt || c.recordingStagingExpiresAt > now),
+  ).length;
+  const failedCount = classes.filter(
+    (c) => !c.driveRecordingUrl && c.recordingStatus === 'FAILED',
+  ).length;
+  const missingCount = classes.length - publishedCount;
+
+  const visible =
+    filter === 'staged'
+      ? classes.filter(
+          (c) =>
+            !c.driveRecordingUrl &&
+            Boolean(c.recordingStagingKey) &&
+            (!c.recordingStagingExpiresAt || c.recordingStagingExpiresAt > now),
+        )
+      : filter === 'published' || filter === 'available'
+        ? classes.filter((c) => Boolean(c.driveRecordingUrl))
+        : filter === 'failed'
+          ? classes.filter((c) => !c.driveRecordingUrl && c.recordingStatus === 'FAILED')
+          : filter === 'missing'
+            ? classes.filter((c) => !c.driveRecordingUrl)
+            : classes;
+
+  async function saveRecordingUrl(formData: FormData) {
+    'use server';
+    const actor = await requireRole('ADMIN');
+    const classId = String(formData.get('classId') ?? '').trim();
+    const url = String(formData.get('driveRecordingUrl') ?? '').trim() || null;
+    if (!classId) return;
+
+    const existing = await prisma.class.findUnique({
+      where: { id: classId },
+      select: { recordingStagingKey: true },
+    });
+
+    await prisma.$transaction(async (tx) => {
+      await tx.class.update({
+        where: { id: classId },
+        data: {
+          driveRecordingUrl: url,
+          recordingStatus: url ? 'PUBLISHED' : 'NONE',
+          ...(url
+            ? {
+                recordingStagingKey: null,
+                recordingStagingExpiresAt: null,
+                recordingStagedById: null,
+                recordingLeaseUntil: null,
+              }
+            : {}),
+        },
+      });
+      await recordAudit(tx, actor.id, 'recording.updated', `Updated recording for class ${classId}`);
+    });
+
+    if (url && existing?.recordingStagingKey) {
+      await deleteObject(existing.recordingStagingKey);
+    }
+
+    revalidatePath('/admin/recordings');
+    revalidatePath('/teacher/classes');
+    revalidatePath('/teacher/recordings');
+    revalidatePath('/student/history');
+  }
+
+  async function triggerAutoYouTube(formData: FormData) {
+    'use server';
+    const actor = await requireRole('ADMIN');
+    const classId = String(formData.get('classId') ?? '').trim();
+    if (!classId) return;
+
+    await uploadStagedRecordingToYouTube(classId);
+    await prisma.$transaction(async (tx) => {
+      await recordAudit(tx, actor.id, 'recording.youtube_auto', `Auto-uploaded class ${classId} to YouTube`);
+    });
+    revalidatePath('/admin/recordings');
+    revalidatePath('/teacher/classes');
+    revalidatePath('/teacher/recordings');
+    revalidatePath('/student/history');
+  }
+
   return (
-    <div className="flex flex-col gap-6">
-      <PageHeader title="Recordings" description={OBS_RECORDING ? 'Every class is streamed from the teacher’s OBS to the AlmaEd YouTube channel as an unlisted video.' : 'Class recording with OBS is off: teachers just join their classes. Earlier recordings stay below.'} />
+    <div className="space-y-6">
+      <PageHeader
+        title="Recordings"
+        description="Automated Cloudflare R2 → YouTube (Unlisted) pipeline and class recording audit."
+        action={
+          <div className="flex flex-wrap items-center gap-1 rounded-lg border border-line bg-surface p-1 text-xs">
+            {([
+              { key: 'all', label: `All (${classes.length})` },
+              { key: 'published', label: `Published (${publishedCount})` },
+              { key: 'staged', label: `Queued (${stagedCount})` },
+              { key: 'failed', label: `Failed (${failedCount})` },
+              { key: 'missing', label: `Missing (${missingCount})` },
+            ] as const).map((tab) => (
+              <Link
+                key={tab.key}
+                href={`/admin/recordings?filter=${tab.key}${query ? `&q=${encodeURIComponent(query)}` : ''}`}
+                className={`rounded-md px-2.5 py-1 font-medium ${
+                  filter === tab.key ? 'bg-primary-600 text-white' : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                {tab.label}
+              </Link>
+            ))}
+          </div>
+        }
+      />
 
-      {searchParams.msg && <p className="rounded-md border border-line bg-surface-muted px-3 py-2 text-sm text-ink">{searchParams.msg.slice(0, 300)}</p>}
+      {/* Pipeline Status Banner */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-semibold text-ink">Pipeline Status:</span>
+          <Badge variant={r2Ready ? 'success' : 'warning'}>
+            R2 Staging: {r2Ready ? 'Connected' : 'Fallback'}
+          </Badge>
+          <Badge variant={autoYouTube ? 'success' : 'neutral'}>
+            Auto-YouTube: {autoYouTube ? 'Active (Unlisted)' : 'Manual Fallback'}
+          </Badge>
+        </div>
+        <span className="text-ink-subtle">
+          {autoYouTube
+            ? 'Teacher uploads auto-publish to AlmaEd YouTube and delete from temporary storage automatically.'
+            : 'Teacher uploads are held in 24-hour temporary storage for download and publishing.'}
+        </span>
+      </div>
 
-      {(channel && !tokenWorks) || searchParams.youtube === 'failed' ? (
-        <a href="#youtube" className="rounded-md border border-danger-line bg-danger-soft px-3 py-2 text-sm font-medium text-danger">
-          {searchParams.youtube === 'failed' ? 'Connecting YouTube failed. Try again, and allow YouTube access.' : 'The YouTube connection no longer works, so classes can’t be recorded. Reconnect it below.'}
-        </a>
-      ) : null}
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+        <Card>
+          <CardContent className="py-3">
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Published</div>
+            <div className="mt-1 text-2xl font-bold text-emerald-600">{publishedCount}</div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="py-3">
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">In 24h Queue</div>
+            <div className="mt-1 text-2xl font-bold text-primary-600">{stagedCount}</div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="py-3">
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Auto-Upload Failed</div>
+            <div className="mt-1 text-2xl font-bold text-red-600">{failedCount}</div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="py-3">
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Missing</div>
+            <div className="mt-1 text-2xl font-bold text-amber-600">{missingCount}</div>
+          </CardContent>
+        </Card>
+      </div>
+
+      <form method="GET" className="flex flex-wrap items-center gap-2">
+        <input type="hidden" name="filter" value={filter} />
+        <input
+          name="q"
+          defaultValue={query}
+          placeholder="Search batch, teacher, or topic…"
+          className="h-9 w-72 rounded-md border border-line-strong bg-surface px-3 text-sm text-ink placeholder:text-ink-subtle focus:border-primary-600 focus:outline-none"
+        />
+        <Button type="submit" size="sm" variant="secondary">
+          Filter
+        </Button>
+        {query && (
+          <Link href={`/admin/recordings?filter=${filter}`} className="text-xs text-ink-muted hover:underline">
+            Clear
+          </Link>
+        )}
+      </form>
 
       <Card>
         <CardHeader>
-          <CardTitle>Class recordings</CardTitle>
+          <CardTitle>Class Recordings ({visible.length})</CardTitle>
         </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          <form className="flex flex-wrap items-end gap-3 text-sm">
-            {searchParams.sort && <input type="hidden" name="sort" value={searchParams.sort} />}
-            {searchParams.dir && <input type="hidden" name="dir" value={searchParams.dir} />}
-            <label className="flex flex-col gap-1">
-              Search
-              <Input type="search" name="q" defaultValue={searchParams.q ?? ''} placeholder="Batch, topic, teacher or student" className="w-56" />
-            </label>
-            <label className="flex flex-col gap-1">
-              Status
-              <Select name="status" defaultValue={status ?? ''}>
-                <option value="">All</option>
-                {STATUSES.map((s) => (
-                  <option key={s} value={s}>
-                    {s.toLowerCase().replace('_', ' ')}
-                  </option>
-                ))}
-              </Select>
-            </label>
-            <label className="flex flex-col gap-1">
-              From
-              <Input type="date" name="from" defaultValue={from} />
-            </label>
-            <label className="flex flex-col gap-1">
-              To
-              <Input type="date" name="to" defaultValue={to} />
-            </label>
-            <label className="flex flex-col gap-1">
-              Teacher
-              <Select name="teacher" defaultValue={searchParams.teacher ?? ''}>
-                <option value="">All</option>
-                {teachers.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </Select>
-            </label>
-            <button type="submit" className={buttonVariants({ variant: 'secondary', size: 'sm' })}>
-              Filter
-            </button>
-          </form>
+        <CardContent>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Date &amp; Time</TableHead>
+                <TableHead>Batch</TableHead>
+                <TableHead>Teacher</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead sortable={false}>Video &amp; Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {visible.map((c) => {
+                const isStagedActive =
+                  Boolean(c.recordingStagingKey) &&
+                  (!c.recordingStagingExpiresAt || c.recordingStagingExpiresAt > now);
+                const hoursLeft =
+                  isStagedActive && c.recordingStagingExpiresAt
+                    ? Math.max(1, Math.ceil((c.recordingStagingExpiresAt.getTime() - now.getTime()) / 3600_000))
+                    : null;
 
-          {recordings.length === 0 ? (
-            <EmptyState icon={<VideoIcon className="h-8 w-8" />} title="No recordings" description="They appear here once teachers start classes from their Classes page." />
-          ) : (
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <SortHead label="Class" col="class" path={path} params={searchParams} view={view} />
-                  <SortHead label="Teacher" col="teacher" path={path} params={searchParams} view={view} />
-                  <TableHead>Students</TableHead>
-                  <SortHead label="Date" col="date" path={path} params={searchParams} view={view} />
-                  <SortHead label="Status" col="status" path={path} params={searchParams} view={view} />
-                  <TableHead></TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {view.total === 0 && (
-                  <TableRow>
-                    <TableCell colSpan={6} className="py-8 text-center text-ink-subtle">
-                      No recordings match.
+                return (
+                  <TableRow key={c.id}>
+                    <TableCell data-sort-value={c.scheduledAt.getTime()} className="text-xs text-ink-muted">
+                      <div className="font-medium text-ink">
+                        {c.scheduledAt.toLocaleString('en-IN', {
+                          timeZone: 'Asia/Kolkata',
+                          dateStyle: 'medium',
+                          timeStyle: 'short',
+                        })}
+                      </div>
+                      {c.topic && <div className="text-[11px] text-ink-subtle">{c.topic}</div>}
                     </TableCell>
-                  </TableRow>
-                )}
-                {view.rows.map((r) => (
-                  <TableRow
-                    key={r.id}
-                    className={r.status === 'PRIVACY_WARNING' ? 'bg-danger-soft/60' : r.status === 'MISSING' && !r.isTest ? 'bg-warning-soft/60' : undefined}
-                  >
-                    <TableCell>
-                      {r.isTest ? (
-                        <Badge variant="neutral">Test stream</Badge>
+                    <TableCell data-sort-value={c.batch.name}>
+                      <Link href={`/admin/batches/${c.batch.id}`} className="font-medium text-primary-600 hover:underline">
+                        {c.batch.name}
+                      </Link>
+                    </TableCell>
+                    <TableCell data-sort-value={c.teacher.name}>
+                      <Link href={`/admin/teachers/${c.teacher.id}`} className="hover:underline">
+                        {c.teacher.name}
+                      </Link>
+                    </TableCell>
+                    <TableCell data-sort-value={c.driveRecordingUrl ? 3 : c.recordingStatus === 'FAILED' ? 2 : isStagedActive ? 1 : 0}>
+                      {c.driveRecordingUrl ? (
+                        <Badge variant="success">Published</Badge>
+                      ) : c.recordingStatus === 'FAILED' ? (
+                        <Badge variant="danger">Auto-Upload Failed</Badge>
+                      ) : isStagedActive ? (
+                        <Badge variant="warning">Queued ({hoursLeft}h left)</Badge>
                       ) : (
-                        <span className="block max-w-[18rem] truncate" title={r.class?.topic ?? undefined}>
-                          <span className="font-medium text-ink">{r.class?.batch.name ?? 'Class removed'}</span>
-                          {r.class?.topic && <span className="text-ink-subtle"> · {r.class.topic}</span>}
-                        </span>
+                        <Badge variant="neutral">Not Uploaded</Badge>
                       )}
                     </TableCell>
-                    <TableCell>{r.teacher.name}</TableCell>
-                    <TableCell className="max-w-[14rem] truncate" title={students(r)}>
-                      {students(r) || '—'}
-                    </TableCell>
-                    <TableCell className="whitespace-nowrap">{formatIst(r.scheduledAt)}</TableCell>
-                    <TableCell>
-                      <RecordingChip status={r.status} />
-                    </TableCell>
-                    <TableCell>
-                      <div className="flex items-start justify-end gap-2">
-                        <div className="flex gap-2">
-                          {r.videoId && (
-                            <a
-                              href={`https://studio.youtube.com/video/${r.videoId}/edit`}
-                              target="_blank"
-                              rel="noreferrer"
-                              className={buttonVariants({ variant: 'ghost', size: 'sm' })}
-                            >
-                              YouTube Studio
-                              <ExternalLinkIcon className="h-3.5 w-3.5" />
-                            </a>
-                          )}
-                          <form action={checkRecording}>
-                            <input type="hidden" name="id" value={r.id} />
-                            <button type="submit" className={buttonVariants({ variant: 'ghost', size: 'sm' })}>
-                              Check now
-                            </button>
-                          </form>
-                          {r.status === 'MISSING' && r.classId && (
-                            <form action={retryRecording}>
-                              <input type="hidden" name="classId" value={r.classId} />
-                              <button type="submit" className={buttonVariants({ variant: 'secondary', size: 'sm' })}>
-                                Retry recording
-                              </button>
-                            </form>
-                          )}
-                        </div>
-                        {r.classId && (r.status === 'RECORDED' || r.status === 'LIVE' || r.status === 'PRIVACY_WARNING') && (
-                          <ClassPlayer classId={r.classId} label="Play" />
+                    <TableCell className="whitespace-normal">
+                      <div className="space-y-2">
+                        {c.driveRecordingUrl && (
+                          <RecordingPlayer
+                            url={c.driveRecordingUrl}
+                            title={`${c.batch.name} recording`}
+                            compact
+                          />
                         )}
+
+                        {isStagedActive && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {autoYouTube && (
+                              <form action={triggerAutoYouTube}>
+                                <input type="hidden" name="classId" value={c.id} />
+                                <Button type="submit" size="sm" variant="secondary">
+                                  Auto-Upload YT
+                                </Button>
+                              </form>
+                            )}
+                            <a
+                              href={`/api/recordings/${c.id}/download`}
+                              className={buttonVariants({ size: 'sm', variant: 'outline' })}
+                            >
+                              Download ↗
+                            </a>
+                          </div>
+                        )}
+
+                        <details className="text-[11px] text-ink-subtle">
+                          <summary className="cursor-pointer hover:text-ink">
+                            {c.driveRecordingUrl ? 'Override URL' : 'Set URL manually'}
+                          </summary>
+                          <form action={saveRecordingUrl} className="mt-1.5 flex items-center gap-1.5">
+                            <input type="hidden" name="classId" value={c.id} />
+                            <input
+                              name="driveRecordingUrl"
+                              defaultValue={c.driveRecordingUrl ?? ''}
+                              placeholder="https://youtu.be/..."
+                              className="h-7 w-48 rounded border border-line-strong bg-surface px-2 text-xs text-ink"
+                            />
+                            <Button type="submit" size="sm" variant="outline">
+                              Save
+                            </Button>
+                          </form>
+                        </details>
                       </div>
                     </TableCell>
                   </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
-          <TablePager path={path} params={searchParams} view={view} />
+                );
+              })}
+              {visible.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={5} className="text-center text-ink-muted py-6">
+                    No classes match this filter.
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
         </CardContent>
       </Card>
-
-      {OBS_RECORDING && (
-      <Card>
-        <CardHeader>
-          <CardTitle>
-            Not recorded <span className="font-normal text-ink-subtle">(last 7 days: {unrecorded.length})</span>
-          </CardTitle>
-          <CardDescription>Online classes that ended without the teacher pressing “Start class and recording”.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {unrecorded.length === 0 ? (
-            <p className="text-sm text-ink-subtle">Every online class of the last 7 days was started with recording.</p>
-          ) : (
-            <ul className="flex flex-col divide-y divide-line text-sm">
-              {unrecorded.map((c) => (
-                <li key={c.id} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 py-2">
-                  <span className="font-medium text-ink">{c.batch.name}</span>
-                  <span className="text-ink-subtle">
-                    {(c.takenBy ?? c.batch.teacher).name} · {formatIst(c.scheduledAt)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </CardContent>
-      </Card>
-      )}
-
-      <Fold title="Teacher streams" description={<>Each teacher’s OBS server and stream key, to set up OBS on their computer for them (made the first time it’s shown). Rotate one if it may have leaked.</>}>
-        {teachers.length === 0 ? (
-          <p className="text-sm text-ink-subtle">No active teachers.</p>
-        ) : (
-          <ul className="flex flex-col divide-y divide-line text-sm">
-            {teachers.map((t) => (
-              <li key={t.id} className="flex flex-wrap items-start justify-between gap-3 py-3">
-                <span className="font-medium text-ink">{t.name}</span>
-                <div className="flex flex-wrap items-start gap-2">
-                  <ObsSetup teacherId={t.id} />
-                  {streamIds.has(t.id) && (
-                    <ConfirmAction
-                      action={rotateTeacherStream}
-                      fields={{ teacherId: t.id }}
-                      label="Rotate key"
-                      question="Their old key stops working. Rotate?"
-                      confirmLabel="Rotate"
-                    />
-                  )}
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Fold>
-
-      <Fold
-        id="youtube"
-        open={!channel || !tokenWorks || searchParams.youtube === 'failed'}
-        title="YouTube connection"
-        description={channel ? <>Connected to <span className="font-medium text-ink">{channel}</span></> : 'Not connected. Connect the AlmaEd channel (not a personal one) once.'}
-      >
-        {youtubeConfigured() ? (
-          <a href="/api/admin/youtube/connect" className={buttonVariants({ size: 'sm', variant: channel ? 'secondary' : 'primary', className: 'self-start' })}>
-            {channel ? 'Reconnect' : 'Connect'}
-          </a>
-        ) : (
-          <p className="text-sm text-ink-subtle">Set GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_TOKEN_KEY first.</p>
-        )}
-        <p className="text-sm text-ink-subtle">
-          Recordings are always Unlisted: only people with the link can watch, and the site only shows it to the class’s teacher, its students
-          and admin. “Made for kids” is set by the YT_MADE_FOR_KIDS setting in Vercel (now: {process.env.YT_MADE_FOR_KIDS ?? 'not set, so recording is off'}).
-        </p>
-      </Fold>
     </div>
   );
 }

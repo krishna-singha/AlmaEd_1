@@ -1,65 +1,215 @@
-import { auth } from '@/lib/auth';
-import { prisma } from '@/lib/prisma';
-import { classesByTeacher, monthRange } from '@/lib/payouts';
-import { formatRupees } from '@/lib/upi';
-import { formatIstDay } from '@/lib/ist';
+import { redirect } from 'next/navigation';
+import { auth } from '@/modules/identity/auth';
+import { prisma } from '@/modules/platform/prisma';
+import { calculateMonthlyTeacherPayout } from '@/modules/billing/payments';
+import { formatIstDay, formatIstTime, istMonthKey } from '@/shared/ist';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardContent } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
 
-const MONTHS = 6;
+export const dynamic = 'force-dynamic';
 
-// The teacher's last six months: classes taken, what they come to at their rate, and whether
-// admin has marked the month paid.
+function recentMonths(curYm: string, count: number): string[] {
+  const [yStr, mStr] = curYm.split('-');
+  let y = Number(yStr);
+  let m = Number(mStr);
+  const out: string[] = [];
+  for (let i = 0; i < count; i += 1) {
+    out.push(`${y}-${String(m).padStart(2, '0')}`);
+    m -= 1;
+    if (m === 0) {
+      m = 12;
+      y -= 1;
+    }
+  }
+  return out;
+}
+
 export default async function TeacherEarningsPage() {
   const session = await auth();
-  const teacherId = session!.user.id;
-  const [y, m] = monthRange().ym.split('-').map(Number);
-  const months = Array.from({ length: MONTHS }, (_, i) => {
-    const d = new Date(Date.UTC(y, m - 1 - i, 1));
-    return monthRange(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
-  });
-  const [rate, classes, payouts] = await Promise.all([
-    prisma.teacherPayRate.findUnique({ where: { teacherId } }),
-    prisma.class.findMany({
-      where: { scheduledAt: { gte: months[MONTHS - 1].start, lt: months[0].end }, OR: [{ takenById: teacherId }, { takenById: null, batch: { teacherId } }] },
-      select: { status: true, scheduledAt: true, takenById: true, batch: { select: { teacherId: true } } },
+  if (!session?.user?.id) redirect('/login');
+
+  const monthKey = istMonthKey(new Date());
+  const months6 = recentMonths(monthKey, 6);
+
+  const [monthlySummaries, payouts] = await Promise.all([
+    Promise.all(months6.map((m) => calculateMonthlyTeacherPayout(session.user.id, m))),
+    prisma.teacherPayout.findMany({
+      where: { teacherId: session.user.id },
+      include: { recordedBy: { select: { name: true } } },
+      orderBy: { paidAt: 'desc' },
+      take: 40,
     }),
-    prisma.teacherPayout.findMany({ where: { teacherId } }),
   ]);
-  const paidOf = new Map(payouts.map((p) => [p.month, p]));
+
+  const cur = monthlySummaries[0]!;
+  const totalPaidAllTime = payouts.reduce((s, p) => s + p.amount, 0);
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="space-y-6">
       <PageHeader
-        title="Earnings"
-        description={rate ? `Your rate is ${formatRupees(rate.perClass)} per class. A class counts once it has ended.` : 'Admin hasn’t set your per-class rate yet.'}
+        title="Earnings & Payouts"
+        description="Your per-class rate, monthly earnings breakdown, unpaid balance due, and full payout history."
       />
+
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <Card>
+          <CardContent className="pt-6">
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Rate per class</div>
+            <div className="mt-1 text-2xl font-bold text-ink">
+              {cur.perClass > 0 ? `₹${cur.perClass.toLocaleString('en-IN')}` : 'Not set'}
+            </div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="pt-6">
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">
+              Ended ({monthKey})
+            </div>
+            <div className="mt-1 text-2xl font-bold text-ink">{cur.classes} classes</div>
+            <div className="mt-1 text-xs text-ink-subtle">
+              Earned ₹{cur.amount.toLocaleString('en-IN')}
+              {cur.upcomingClasses > 0 ? ` · +${cur.upcomingClasses} upcoming` : ''}
+            </div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="pt-6">
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">
+              Paid ({monthKey})
+            </div>
+            <div className="mt-1 text-2xl font-bold text-emerald-600">
+              ₹{cur.paidAmount.toLocaleString('en-IN')}
+            </div>
+            <div className="mt-1 text-xs text-ink-subtle">
+              {cur.paidClasses} classes settled · All-time ₹{totalPaidAllTime.toLocaleString('en-IN')}
+            </div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="pt-6">
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">
+              Balance Due ({monthKey})
+            </div>
+            <div className="mt-1 text-2xl font-bold text-amber-600">
+              ₹{cur.balanceDue.toLocaleString('en-IN')}
+            </div>
+            <div className="mt-1 text-xs text-ink-subtle">
+              {cur.unpaidClasses} unpaid ended class{cur.unpaidClasses === 1 ? '' : 'es'}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Month-by-Month Summary */}
       <Card>
-        <CardContent className="overflow-x-auto pt-4">
+        <CardHeader>
+          <CardTitle>Monthly Summary (Last 6 Months)</CardTitle>
+        </CardHeader>
+        <CardContent>
           <Table>
             <TableHeader>
               <TableRow>
                 <TableHead>Month</TableHead>
-                <TableHead>Classes</TableHead>
-                <TableHead>Amount</TableHead>
+                <TableHead>Ended Classes</TableHead>
+                <TableHead>Earned</TableHead>
+                <TableHead>Paid</TableHead>
+                <TableHead>Balance Due</TableHead>
                 <TableHead>Status</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {months.map((m) => {
-                const paid = paidOf.get(m.ym);
-                const count = classesByTeacher(classes.filter((c) => c.scheduledAt >= m.start && c.scheduledAt < m.end)).get(teacherId) ?? 0;
+              {monthlySummaries.map((m) => {
+                const status =
+                  m.classes === 0
+                    ? 'No classes'
+                    : m.balanceDue === 0
+                      ? 'Settled'
+                      : m.paidAmount > 0
+                        ? 'Partial'
+                        : 'Due';
                 return (
-                  <TableRow key={m.ym}>
-                    <TableCell className="font-medium">{m.start.toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', month: 'long', year: 'numeric' })}</TableCell>
-                    <TableCell className="tabular-nums">{paid ? paid.classes : count}</TableCell>
-                    <TableCell className="tabular-nums">{paid ? formatRupees(paid.amount) : rate ? formatRupees(count * rate.perClass) : '—'}</TableCell>
-                    <TableCell>{paid ? <Badge variant="success">Paid {formatIstDay(paid.paidAt)}</Badge> : <span className="text-xs text-ink-subtle">Not paid yet</span>}</TableCell>
+                  <TableRow key={m.month}>
+                    <TableCell className="font-medium text-ink">{m.month}</TableCell>
+                    <TableCell>{m.classes}</TableCell>
+                    <TableCell>₹{m.amount.toLocaleString('en-IN')}</TableCell>
+                    <TableCell className="text-emerald-700">
+                      ₹{m.paidAmount.toLocaleString('en-IN')} ({m.paidClasses} cls)
+                    </TableCell>
+                    <TableCell className="font-semibold text-amber-700">
+                      ₹{m.balanceDue.toLocaleString('en-IN')}
+                    </TableCell>
+                    <TableCell>
+                      <Badge
+                        variant={
+                          status === 'Settled'
+                            ? 'success'
+                            : status === 'Partial'
+                              ? 'info'
+                              : status === 'Due'
+                                ? 'warning'
+                                : 'neutral'
+                        }
+                      >
+                        {status}
+                      </Badge>
+                    </TableCell>
                   </TableRow>
                 );
               })}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+
+      {/* Payout Transaction History */}
+      <Card>
+        <CardHeader>
+          <CardTitle>Payout History ({payouts.length})</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Paid On (IST)</TableHead>
+                <TableHead>Month</TableHead>
+                <TableHead>Classes</TableHead>
+                <TableHead>Rate</TableHead>
+                <TableHead>Amount Paid</TableHead>
+                <TableHead>Method</TableHead>
+                <TableHead>Txn ID / Note</TableHead>
+                <TableHead>Recorded By</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {payouts.map((p) => (
+                <TableRow key={p.id}>
+                  <TableCell className="text-xs text-ink-muted">
+                    {formatIstDay(p.paidAt)} · {formatIstTime(p.paidAt)}
+                  </TableCell>
+                  <TableCell className="font-medium text-ink">{p.month}</TableCell>
+                  <TableCell>{p.classes}</TableCell>
+                  <TableCell>₹{p.rateSnapshot}</TableCell>
+                  <TableCell>
+                    <Badge variant="success">₹{p.amount.toLocaleString('en-IN')}</Badge>
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant="neutral">
+                      {p.method === 'BANK_TRANSFER' ? 'Bank Transfer' : p.method}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="text-xs text-ink-muted">
+                    {[p.reference, p.note].filter(Boolean).join(' · ') || '—'}
+                  </TableCell>
+                  <TableCell className="text-xs text-ink-muted">{p.recordedBy.name}</TableCell>
+                </TableRow>
+              ))}
+              {payouts.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={8} className="text-ink-muted">No payouts recorded yet.</TableCell>
+                </TableRow>
+              )}
             </TableBody>
           </Table>
         </CardContent>

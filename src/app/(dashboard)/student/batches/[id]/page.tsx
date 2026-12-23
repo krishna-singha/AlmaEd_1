@@ -1,184 +1,461 @@
 import Link from 'next/link';
-import { notFound } from 'next/navigation';
-import { BatchDiscussion } from '@/components/batch-discussion';
-import { auth } from '@/lib/auth';
-import { prisma } from '@/lib/prisma';
-import { addCalendarUrl } from '@/lib/google-calendar';
-import { ResourcesTable } from '@/components/resources-table';
-import { StudentHomeworkCard } from '@/components/homework-card';
-import { attachResourceDueDates } from '@/lib/resource-due-dates';
-import { getDoubtThread } from '@/lib/doubts';
-import { DoubtChat } from '@/components/doubt-chat';
-import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card';
-import { PageTabs, pickTab } from '@/components/ui/fold';
-import { EmptyState } from '@/components/ui/empty-state';
-import { timeZonesOf } from '@/lib/time-zone';
-import { ClassRow } from '@/components/class-row';
-import { buttonVariants } from '@/components/ui/button';
-import { BookOpenIcon, CalendarIcon, ChevronLeftIcon, VideoIcon, ExternalLinkIcon } from '@/components/ui/icons';
-import { formatIstDayLabel, formatIstTime, startOfTodayIst } from '@/lib/ist';
-import { ClassPlayer } from '@/components/class-player';
-import { openLabel, platformOf } from '@/lib/platform';
+import { notFound, redirect } from 'next/navigation';
+import { revalidatePath } from 'next/cache';
+import { auth } from '@/modules/identity/auth';
+import { prisma } from '@/modules/platform/prisma';
+import {
+  decryptChatBody,
+  parseDoubtMeta,
+  sendDoubtMessage,
+  updateDoubtMessageMeta,
+} from '@/modules/comms/doubt';
+import { submitHomework } from '@/modules/learning/resources';
+import { isJoinWindowOpen } from '@/modules/meetings/join-window';
+import { formatIstDay, formatIstTime } from '@/shared/ist';
+import { FlashBanner } from '@/components/flash-banner';
+import { JoinMeetButton } from '@/components/join-meet-button';
+import { PageHeader } from '@/components/ui/page-header';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Badge, ClassStatusBadge } from '@/components/ui/badge';
+import { Button, buttonVariants } from '@/components/ui/button';
 
-// One part of the batch at a time.
-const TABS = [
-  { id: 'classes', label: 'Classes' },
-  { id: 'assignments', label: 'Assignments' },
-  { id: 'doubts', label: 'Ask a doubt' },
-  { id: 'recordings', label: 'Recordings' },
-  { id: 'discussion', label: 'Discussion' },
-] as const;
+export const dynamic = 'force-dynamic';
 
-export default async function StudentBatchPage({ params, searchParams }: { params: { id: string }; searchParams: { tab?: string } }) {
+type TabKey = 'classes' | 'resources' | 'quizzes' | 'doubts';
+
+const TABS: Array<{ key: TabKey; label: string }> = [
+  { key: 'classes', label: 'Classes' },
+  { key: 'resources', label: 'Notes & Homework' },
+  { key: 'quizzes', label: 'Quizzes' },
+  { key: 'doubts', label: 'Doubts & Chat' },
+];
+
+const inputClass =
+  'h-9 flex-1 rounded-md border border-line-strong bg-surface px-3 text-sm text-ink placeholder:text-ink-subtle focus:border-primary-600 focus:outline-none';
+
+function pickTab(raw?: string): TabKey {
+  if (raw === 'resources' || raw === 'quizzes' || raw === 'doubts') return raw;
+  return 'classes';
+}
+
+export default async function StudentBatchPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ tab?: string; ok?: string; error?: string }>;
+}) {
   const session = await auth();
-  const studentId = session!.user.id;
-  const tz = (await timeZonesOf([studentId])).get(studentId);
+  if (!session?.user) redirect('/login');
 
-  const membership = await prisma.batchStudent.findUnique({
-    where: { batchId_studentId: { batchId: params.id, studentId } },
+  const { id } = await params;
+  const sp = await searchParams;
+  const activeTab = pickTab(sp.tab);
+  const now = new Date();
+
+  const batch = await prisma.batch.findFirst({
+    where: {
+      id,
+      archivedAt: null,
+      students: { some: { studentId: session.user.id } },
+    },
     include: {
-      batch: {
+      teacher: { select: { name: true } },
+      classes: {
+        orderBy: { scheduledAt: 'desc' },
+        take: 30,
+      },
+      resources: {
+        orderBy: { createdAt: 'desc' },
+        take: 30,
         include: {
-          teacher: true,
-          classes: { where: { scheduledAt: { gte: startOfTodayIst() }, status: { not: 'REMOVED' } }, orderBy: { scheduledAt: 'asc' }, include: { location: true } },
-          resources: { orderBy: { createdAt: 'desc' }, take: 20 },
+          submissions: {
+            where: { studentId: session.user.id },
+            take: 1,
+          },
         },
+      },
+      quizzes: {
+        orderBy: { createdAt: 'desc' },
+        include: {
+          attempts: {
+            where: { studentId: session.user.id },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+          },
+        },
+      },
+      doubtMessages: {
+        where: { studentId: session.user.id },
+        orderBy: { createdAt: 'asc' },
+        take: 40,
       },
     },
   });
+  if (!batch) notFound();
 
-  if (!membership || membership.batch.archivedAt) notFound();
-  const { batch } = membership;
+  async function askDoubt(formData: FormData) {
+    'use server';
+    const cur = await auth();
+    if (!cur?.user) throw new Error('Unauthorized');
+    const body = String(formData.get('body') ?? '').trim();
+    const isDoubt = formData.get('isDoubt') === '1';
+    if (!body) return;
+    await sendDoubtMessage({
+      batchId: id,
+      studentId: cur.user.id,
+      senderId: cur.user.id,
+      body,
+      isDoubt,
+    });
+    revalidatePath(`/student/batches/${id}`);
+    redirect(`/student/batches/${id}?tab=doubts&ok=Message+sent.`);
+  }
 
-  const resources = await attachResourceDueDates(batch.resources);
-  const doubtMessages = await getDoubtThread(batch.id, studentId);
-  // Recorded classes of this batch, newest first (the player itself checks access again).
-  const recordings = await prisma.classRecording.findMany({
-    where: { class: { batchId: batch.id }, status: { in: ['RECORDED', 'LIVE'] } },
-    select: { classId: true, scheduledAt: true, class: { select: { topic: true } } },
-    orderBy: { scheduledAt: 'desc' },
-    take: 20,
+  async function reopenDoubtAction(formData: FormData) {
+    'use server';
+    const cur = await auth();
+    if (!cur?.user) throw new Error('Unauthorized');
+    const messageId = String(formData.get('messageId') ?? '').trim();
+    if (!messageId) return;
+    await updateDoubtMessageMeta({ messageId, resolved: false });
+    revalidatePath(`/student/batches/${id}`);
+    redirect(`/student/batches/${id}?tab=doubts&ok=Doubt+reopened.`);
+  }
+
+  async function handleHomework(formData: FormData) {
+    'use server';
+    const cur = await auth();
+    if (!cur?.user) throw new Error('Unauthorized');
+    const resourceId = String(formData.get('resourceId') ?? '');
+    const answer = String(formData.get('answer') ?? '').trim();
+    if (!resourceId || !answer) return;
+    await submitHomework({ resourceId, studentId: cur.user.id, answer });
+    revalidatePath(`/student/batches/${id}`);
+    redirect(`/student/batches/${id}?tab=resources&ok=Homework+submitted.`);
+  }
+
+  const nextClass = batch.classes
+    .filter((c) => c.status === 'SCHEDULED' && c.scheduledAt >= now)
+    .sort((a, b) => a.scheduledAt.getTime() - b.scheduledAt.getTime())[0];
+
+  const markedDoubts = batch.doubtMessages.filter((m) => {
+    const meta = parseDoubtMeta(m.aiCheck);
+    return meta.isDoubt && !meta.deleted;
   });
 
-  const tab = pickTab(TABS, searchParams.tab);
   return (
-    <div className="flex flex-col gap-6">
-      <div>
-        <Link href="/student" className="mb-3 inline-flex items-center gap-1 text-sm font-medium text-ink-subtle transition-colors hover:text-ink">
-          <ChevronLeftIcon className="h-4 w-4" />
-          My classes
-        </Link>
-        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight text-ink">{batch.name}</h1>
-            <p className="mt-1 text-sm text-ink-subtle">
-              with {batch.teacher.name}
-              {batch.scheduleNote && ` · ${batch.scheduleNote}`}
-            </p>
-          </div>
-          <a href={batch.meetLink} target="_blank" rel="noreferrer" className={buttonVariants({ className: 'flex-none' })}>
-            <VideoIcon className="h-4 w-4" />
-            {openLabel(platformOf(batch))}
-          </a>
-        </div>
-        <div className="mt-4 flex flex-wrap gap-2">
-          {batch.driveLink && (
-            <a href={batch.driveLink} target="_blank" rel="noreferrer" className={buttonVariants({ variant: 'secondary', size: 'sm' })}>
-              <BookOpenIcon className="h-4 w-4" />
-              Notes and assignments
-              <ExternalLinkIcon className="h-3.5 w-3.5" />
-            </a>
-          )}
-          {batch.googleCalendarId && (
-            // The batch's own Google Calendar, shared with its teacher and families: added once, then it updates itself.
-            <a href={addCalendarUrl(batch.googleCalendarId)} target="_blank" rel="noreferrer" className={buttonVariants({ variant: 'secondary', size: 'sm' })}>
-              <CalendarIcon className="h-4 w-4" />
-              Add to Google Calendar
-            </a>
-          )}
-          {/* The next 30 days as a .ics file to import into Google/Apple Calendar or Outlook. */}
-          <a href={`/api/batches/${batch.id}/calendar`} download className={buttonVariants({ variant: 'secondary', size: 'sm' })}>
-            <CalendarIcon className="h-4 w-4" />
-            Download calendar (30 days)
-          </a>
-        </div>
-      </div>
+    <div className="space-y-6">
+      <PageHeader
+        title={batch.name}
+        description={`Teacher: ${batch.teacher.name} · ${batch.durationMinutes} min session`}
+        action={
+          <Link href="/student" className={buttonVariants({ size: 'sm', variant: 'outline' })}>
+            ← Home
+          </Link>
+        }
+      />
 
-      <PageTabs tabs={TABS.filter((x) => x.id !== 'recordings' || recordings.length > 0)} current={tab} href={(id) => `/student/batches/${batch.id}?tab=${id}`} />
-      {tab === 'classes' && (
+      <FlashBanner message={sp.ok} variant="success" durationMs={5000} clearParams={['ok']} />
+      <FlashBanner message={sp.error} variant="danger" durationMs={7000} clearParams={['error']} />
+
+      {/* Next Class Spotlight */}
+      {nextClass && (
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-primary-600/25 bg-primary-600/[0.05] px-4 py-3.5">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Badge variant="info">Next Class</Badge>
+              {nextClass.kind === 'TEST' && <Badge variant="info">Test</Badge>}
+              <span className="font-medium text-ink-muted">
+                {formatIstDay(nextClass.scheduledAt)} · {formatIstTime(nextClass.scheduledAt)} IST (
+                {nextClass.durationMinutes} min)
+              </span>
+            </div>
+            {nextClass.topic && (
+              <div className="text-sm font-semibold text-ink">Topic: {nextClass.topic}</div>
+            )}
+          </div>
+          <JoinMeetButton
+            classId={nextClass.id}
+            scheduledAtIso={nextClass.scheduledAt.toISOString()}
+            durationMinutes={nextClass.durationMinutes}
+            hasJoinUrl={Boolean(nextClass.joinUrl)}
+            initialOpen={
+              Boolean(nextClass.joinUrl) &&
+              isJoinWindowOpen(nextClass.scheduledAt, nextClass.durationMinutes, now)
+            }
+          />
+        </div>
+      )}
+
+      {/* Tabs */}
+      <nav className="flex flex-wrap gap-1 border-b border-line pb-px" aria-label="Batch sections">
+        {TABS.map((t) => {
+          const isActive = activeTab === t.key;
+          return (
+            <Link
+              key={t.key}
+              href={`/student/batches/${id}?tab=${t.key}`}
+              className={`rounded-t-lg px-4 py-2 text-sm font-medium transition-colors ${
+                isActive
+                  ? 'border border-b-0 border-line bg-surface text-ink'
+                  : 'text-ink-muted hover:bg-surface-muted/60 hover:text-ink'
+              }`}
+            >
+              {t.label}
+              {t.key === 'classes' && ` (${batch.classes.length})`}
+              {t.key === 'resources' && ` (${batch.resources.length})`}
+              {t.key === 'quizzes' && ` (${batch.quizzes.length})`}
+              {t.key === 'doubts' && ` (${markedDoubts.length})`}
+            </Link>
+          );
+        })}
+      </nav>
+
+      {/* TAB 1: CLASSES */}
+      {activeTab === 'classes' && (
         <Card>
           <CardHeader>
-            <CardTitle>Classes</CardTitle>
+            <CardTitle>Classes ({batch.classes.length})</CardTitle>
           </CardHeader>
-          <CardContent className="pt-2 sm:pt-3">
+          <CardContent className="p-0">
             {batch.classes.length === 0 ? (
-              <EmptyState icon={<CalendarIcon className="h-8 w-8" />} title="No classes yet" description="Classes appear here once your admin schedules them." />
+              <p className="py-8 text-center text-sm text-ink-subtle">No classes in this batch yet.</p>
             ) : (
-              <ul className="flex flex-col divide-y divide-line">
-                {batch.classes.map((cls) => (
-                  <ClassRow key={cls.id} cls={cls} batchMeetLink={batch.meetLink} place={cls.location?.address} showStatus tz={tz} />
-                ))}
-              </ul>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Date &amp; Time</TableHead>
+                    <TableHead>Topic</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead>Join</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {batch.classes.map((c) => (
+                    <TableRow key={c.id}>
+                      <TableCell className="font-medium text-ink">
+                        {formatIstDay(c.scheduledAt)} · {formatIstTime(c.scheduledAt)}
+                        <span className="ml-1.5 text-xs font-normal text-ink-subtle">
+                          ({c.durationMinutes}m)
+                        </span>
+                      </TableCell>
+                      <TableCell className="text-ink-muted">
+                        {c.kind === 'TEST' && (
+                          <Badge variant="info" className="mr-1.5">
+                            Test
+                          </Badge>
+                        )}
+                        {c.topic ?? '—'}
+                      </TableCell>
+                      <TableCell>
+                        <ClassStatusBadge status={c.status} scheduledAt={c.scheduledAt} now={now} />
+                      </TableCell>
+                      <TableCell>
+                        {c.status === 'SCHEDULED' ? (
+                          <JoinMeetButton
+                            classId={c.id}
+                            scheduledAtIso={c.scheduledAt.toISOString()}
+                            durationMinutes={c.durationMinutes}
+                            hasJoinUrl={Boolean(c.joinUrl)}
+                            initialOpen={
+                              Boolean(c.joinUrl) &&
+                              isJoinWindowOpen(c.scheduledAt, c.durationMinutes, now)
+                            }
+                          />
+                        ) : (
+                          <span className="text-xs text-ink-subtle">—</span>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
             )}
           </CardContent>
         </Card>
       )}
-      {tab === 'assignments' && (
-        <>
-          <Card>
-            <CardHeader>
-              <CardTitle>Assignments and tests</CardTitle>
-              <CardDescription>Shared by your teacher. Newest first.</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <ResourcesTable resources={resources} />
-            </CardContent>
-          </Card>
-          <StudentHomeworkCard batchId={batch.id} studentId={studentId} />
-        </>
-      )}
-      {tab === 'doubts' && (
+
+      {/* TAB 2: RESOURCES & HOMEWORK */}
+      {activeTab === 'resources' && (
         <Card>
           <CardHeader>
-            <CardTitle>Doubts</CardTitle>
-            <CardDescription>Ask your teacher privately. Only you, your teacher and admin can see this.</CardDescription>
+            <CardTitle>Notes &amp; Assignments ({batch.resources.length})</CardTitle>
           </CardHeader>
-          <CardContent>
-            <DoubtChat
-              viewer="student"
-              batchId={batch.id}
-              studentId={studentId}
-              currentUserId={studentId}
-              messages={doubtMessages}
-              readOnly={false}
-            />
+          <CardContent className="divide-y divide-line">
+            {batch.resources.length === 0 ? (
+              <p className="py-6 text-center text-sm text-ink-subtle">No resources shared yet.</p>
+            ) : (
+              batch.resources.map((r) => {
+                const sub = r.submissions[0];
+                return (
+                  <div key={r.id} className="space-y-2 py-3.5 first:pt-0 last:pb-0 text-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Badge variant="info">{r.type}</Badge>
+                        <span className="font-medium text-ink">{r.title}</span>
+                        {sub && <Badge variant="success">Submitted</Badge>}
+                      </div>
+                      <a
+                        href={r.fileUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-xs font-medium text-primary-600 hover:underline"
+                      >
+                        Open file ↗
+                      </a>
+                    </div>
+                    {r.type === 'ASSIGNMENT' && (
+                      <form action={handleHomework} className="flex flex-wrap gap-2">
+                        <input type="hidden" name="resourceId" value={r.id} />
+                        <input
+                          name="answer"
+                          defaultValue={sub?.answer ?? ''}
+                          placeholder="Write homework answer..."
+                          className={inputClass}
+                        />
+                        <Button type="submit" size="sm">
+                          {sub ? 'Update' : 'Submit'}
+                        </Button>
+                      </form>
+                    )}
+                  </div>
+                );
+              })
+            )}
           </CardContent>
         </Card>
       )}
-      {tab === 'recordings' && recordings.length > 0 && (
+
+      {/* TAB 3: QUIZZES */}
+      {activeTab === 'quizzes' && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Batch Quizzes ({batch.quizzes.length})</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2.5 text-sm">
+            {batch.quizzes.length === 0 ? (
+              <p className="py-6 text-center text-sm text-ink-subtle">No quizzes assigned yet.</p>
+            ) : (
+              batch.quizzes.map((q) => {
+                const att = q.attempts[0];
+                return (
+                  <Link
+                    key={q.id}
+                    href={`/student/quizzes/${q.id}`}
+                    className="flex items-center justify-between rounded-xl border border-line px-4 py-3 transition hover:border-primary-600/40 hover:bg-surface-muted/40"
+                  >
+                    <div>
+                      <div className="font-semibold text-ink">{q.title}</div>
+                      <div className="text-xs text-ink-subtle">
+                        {att
+                          ? `Scored ${att.score}/${att.total} (${Math.round((att.score / Math.max(1, att.total)) * 100)}%)`
+                          : 'Not attempted yet'}
+                      </div>
+                    </div>
+                    <Badge variant={att ? 'success' : 'info'}>
+                      {att ? 'Review →' : 'Attempt →'}
+                    </Badge>
+                  </Link>
+                );
+              })
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* TAB 4: DOUBTS & CHAT */}
+      {activeTab === 'doubts' && (
+        <div className="space-y-6">
+          {markedDoubts.length > 0 && (
+            <Card>
+              <CardHeader>
+                <CardTitle>My Marked Doubts ({markedDoubts.length})</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-2.5 text-sm">
+                {markedDoubts.map((m) => {
+                  const meta = parseDoubtMeta(m.aiCheck);
+                  return (
+                    <div
+                      key={m.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line p-3"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 text-xs text-ink-subtle">
+                          <span>{formatIstDay(m.createdAt)} · {formatIstTime(m.createdAt)}</span>
+                          <Badge variant={meta.resolved ? 'success' : 'warning'}>
+                            {meta.resolved ? 'Resolved' : 'Open Doubt'}
+                          </Badge>
+                        </div>
+                        <p className="mt-1 text-sm text-ink">{decryptChatBody(m.body)}</p>
+                      </div>
+                      {meta.resolved && (
+                        <form action={reopenDoubtAction}>
+                          <input type="hidden" name="messageId" value={m.id} />
+                          <Button type="submit" size="sm" variant="outline">
+                            Reopen
+                          </Button>
+                        </form>
+                      )}
+                    </div>
+                  );
+                })}
+              </CardContent>
+            </Card>
+          )}
+
           <Card>
             <CardHeader>
-              <CardTitle>Recordings</CardTitle>
-              <CardDescription>Watch your earlier classes again. Only you, your teacher and admin can see them.</CardDescription>
+              <CardTitle>Private Doubt Chat</CardTitle>
             </CardHeader>
-            <CardContent>
-              <ul className="flex flex-col divide-y divide-line">
-                {recordings.map((r) => (
-                  <li key={r.classId} className="flex flex-col gap-2 py-3 text-sm">
-                    <span className="flex flex-wrap items-baseline gap-2">
-                      <span className="font-medium text-ink">{formatIstDayLabel(r.scheduledAt)}</span>
-                      <span className="text-ink-subtle">{formatIstTime(r.scheduledAt)} IST</span>
-                      {r.class?.topic && <span className="text-ink-muted">{r.class.topic}</span>}
-                    </span>
-                    <ClassPlayer classId={r.classId!} />
-                  </li>
-                ))}
-              </ul>
+            <CardContent className="space-y-3">
+              <div className="space-y-2 text-sm">
+                {batch.doubtMessages.length === 0 ? (
+                  <p className="text-ink-subtle">No messages yet. Ask a question below.</p>
+                ) : (
+                  batch.doubtMessages.map((m) => {
+                    const meta = parseDoubtMeta(m.aiCheck);
+                    return (
+                      <div key={m.id} className={m.senderId === session.user.id ? 'text-right' : 'text-left'}>
+                        <span
+                          className={
+                            meta.deleted
+                              ? 'inline-block rounded-lg border border-dashed border-line px-3 py-1.5 text-xs italic text-ink-subtle'
+                              : m.senderId === session.user.id
+                                ? 'inline-block rounded-lg bg-primary-600 px-3 py-1.5 text-white'
+                                : 'inline-block rounded-lg bg-surface-muted px-3 py-1.5 text-ink'
+                          }
+                        >
+                          {meta.deleted ? (
+                            'This message was deleted'
+                          ) : (
+                            <>
+                              {m.imageUrl && (
+                                <a href={m.imageUrl} target="_blank" rel="noreferrer" className="mb-1 block text-xs underline">
+                                  View attachment →
+                                </a>
+                              )}
+                              {decryptChatBody(m.body)}
+                            </>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+              <form action={askDoubt} className="flex flex-wrap items-center gap-2 pt-2">
+                <input name="body" placeholder="Ask a message or doubt (no phone/email)..." required className={inputClass} />
+                <label className="inline-flex items-center gap-1.5 text-xs text-ink-muted">
+                  <input type="checkbox" name="isDoubt" value="1" className="rounded border-line-strong" />
+                  <span>Mark as doubt</span>
+                </label>
+                <Button type="submit">Send</Button>
+              </form>
             </CardContent>
           </Card>
-      )}
-      {tab === 'discussion' && (
-        <BatchDiscussion batchId={batch.id} userId={studentId} isTeacher={false} />
+        </div>
       )}
     </div>
   );

@@ -1,117 +1,216 @@
+import Link from 'next/link';
 import { notFound } from 'next/navigation';
-import { prisma } from '@/lib/prisma';
-import { addLesson, deleteCourse, removeLesson, setCourseDrip, updateCourse } from '@/lib/course-actions';
-import { DRIP_DAYS, dripKey } from '@/lib/course';
+import { revalidatePath } from 'next/cache';
+import { requireRole } from '@/modules/identity/guards';
+import { prisma } from '@/modules/platform/prisma';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Field, Input, SubmitButton } from '@/components/form';
-import { buttonVariants } from '@/components/ui/button';
-import { ConfirmAction } from '@/components/confirm-action';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 
-const area = 'min-h-20 rounded-md border border-line-strong bg-surface px-3 py-2 text-sm font-normal text-ink focus:border-primary-500 focus:outline-none';
+const inputClass =
+  'h-9 w-full rounded-md border border-line-strong bg-surface px-3 text-sm text-ink placeholder:text-ink-subtle focus:border-primary-600 focus:outline-none';
 
-export default async function AdminCoursePage({ params }: { params: { id: string } }) {
+export default async function AdminCourseDetailPage({
+  params,
+}: {
+  params: Promise<{ id: string }>;
+}) {
+  const { id } = await params;
+
   const course = await prisma.course.findUnique({
-    where: { id: params.id },
-    include: { lessons: { orderBy: { position: 'asc' }, include: { _count: { select: { progress: true } } } } },
+    where: { id },
+    include: {
+      lessons: {
+        include: { _count: { select: { progress: true } } },
+        orderBy: { position: 'asc' },
+      },
+    },
   });
+
   if (!course) notFound();
-  const drip = (await prisma.appSetting.findUnique({ where: { key: dripKey(course.id) } }))?.value ?? '';
+
+  async function updateCourse(formData: FormData) {
+    'use server';
+    await requireRole('ADMIN');
+    const title = String(formData.get('title') ?? '').trim();
+    const description = String(formData.get('description') ?? '').trim() || null;
+    const priceRaw = String(formData.get('price') ?? '').trim();
+    const price = priceRaw ? Number(priceRaw) : null;
+    const published = formData.get('published') === 'on';
+    if (!title) return;
+
+    await prisma.course.update({
+      where: { id },
+      data: { title, description, price: Number.isFinite(price) ? price : null, published },
+    });
+    revalidatePath(`/admin/courses/${id}`);
+    revalidatePath('/admin/courses');
+  }
+
+  async function addLesson(formData: FormData) {
+    'use server';
+    await requireRole('ADMIN');
+    const title = String(formData.get('title') ?? '').trim();
+    const videoId = String(formData.get('videoId') ?? '').trim();
+    const notes = String(formData.get('notes') ?? '').trim() || null;
+    const position = Number(formData.get('position') ?? course!.lessons.length + 1);
+    if (!title || !videoId) return;
+
+    await prisma.courseLesson.create({
+      data: {
+        courseId: id,
+        title,
+        videoId,
+        notes,
+        position: Number.isFinite(position) && position > 0 ? position : 1,
+      },
+    });
+    revalidatePath(`/admin/courses/${id}`);
+  }
+
+  async function deleteLesson(formData: FormData) {
+    'use server';
+    await requireRole('ADMIN');
+    const lessonId = String(formData.get('lessonId') ?? '');
+    if (!lessonId) return;
+    await prisma.courseLesson.delete({ where: { id: lessonId } });
+    revalidatePath(`/admin/courses/${id}`);
+  }
 
   return (
-    <div className="flex max-w-3xl flex-col gap-6">
-      <PageHeader title={course.title} description="Course details, then its lessons in order." />
-      <Card>
-        <CardContent className="pt-5">
-          <form action={updateCourse} className="flex flex-col gap-3">
-            <input type="hidden" name="id" value={course.id} />
-            <Field label="Title">
-              <Input name="title" required maxLength={120} defaultValue={course.title} />
-            </Field>
-            <Field label="Description">
-              <textarea name="description" maxLength={2000} defaultValue={course.description ?? ''} className={area} />
-            </Field>
-            <Field label="Price in rupees (optional; shown on the public page only if set)">
-              <Input name="price" type="number" min={1} defaultValue={course.price ?? ''} className="w-40" />
-            </Field>
-            <Field label="Bundle (optional; courses with the same name are grouped on the public Courses page)">
-              <Input name="bundle" maxLength={80} defaultValue={course.bundle ?? ''} placeholder="e.g. Class 6 Maths" />
-            </Field>
-            <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" name="published" defaultChecked={course.published} /> Published (students and the public Courses page can see it)
-            </label>
-            <div>
-              <SubmitButton>Save</SubmitButton>
-            </div>
-          </form>
-        </CardContent>
-      </Card>
+    <div className="space-y-6">
+      <PageHeader
+        title={course.title}
+        description={course.description ?? 'Edit course details and manage ordered lessons.'}
+        action={
+          <div className="flex items-center gap-2">
+            <Badge variant={course.published ? 'success' : 'neutral'}>
+              {course.published ? 'Published' : 'Draft'}
+            </Badge>
+            <Link
+              href="/admin/courses"
+              className="inline-flex h-8 items-center rounded-md border border-line bg-surface px-3 text-xs font-medium text-ink hover:bg-surface-muted"
+            >
+              All courses
+            </Link>
+          </div>
+        }
+      />
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card>
+          <CardHeader>
+            <CardTitle>Course details</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <form action={updateCourse} className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-medium text-ink-muted">Title</label>
+                <input name="title" defaultValue={course.title} required className={`mt-1 ${inputClass}`} />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-ink-muted">Description</label>
+                <input name="description" defaultValue={course.description ?? ''} className={`mt-1 ${inputClass}`} />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-ink-muted">Price (₹, blank = Free)</label>
+                  <input name="price" type="number" min={0} defaultValue={course.price ?? ''} className={`mt-1 ${inputClass}`} />
+                </div>
+                <div className="flex items-end pb-2 text-xs text-ink-muted">
+                  <label className="inline-flex items-center gap-2">
+                    <input type="checkbox" name="published" defaultChecked={course.published} />
+                    <span>Published to students</span>
+                  </label>
+                </div>
+              </div>
+              <Button type="submit" size="sm">Save course</Button>
+            </form>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle>Add lesson</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <form action={addLesson} className="space-y-3">
+              <div className="grid grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-ink-muted">Order #</label>
+                  <input
+                    name="position"
+                    type="number"
+                    min={1}
+                    defaultValue={course.lessons.length + 1}
+                    className={`mt-1 ${inputClass}`}
+                  />
+                </div>
+                <div className="col-span-3">
+                  <label className="block text-[11px] font-medium text-ink-muted">Lesson title</label>
+                  <input name="title" placeholder="e.g. Introduction to Quadratics" required className={`mt-1 ${inputClass}`} />
+                </div>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-ink-muted">Video URL or YouTube ID</label>
+                <input name="videoId" placeholder="e.g. dQw4w9WgXcQ or https://…" required className={`mt-1 ${inputClass}`} />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-ink-muted">Notes (optional)</label>
+                <input name="notes" placeholder="Key formulas or summary" className={`mt-1 ${inputClass}`} />
+              </div>
+              <Button type="submit" size="sm">Add lesson</Button>
+            </form>
+          </CardContent>
+        </Card>
+      </div>
 
       <Card>
         <CardHeader>
-          <CardTitle>How lessons open</CardTitle>
-          <CardDescription>All at once, or one by one (like Wise&rsquo;s drip): each lesson opens when the student marks the one before done, and optionally only some days after.</CardDescription>
+          <CardTitle>Lessons ({course.lessons.length})</CardTitle>
         </CardHeader>
         <CardContent>
-          <form action={setCourseDrip} className="flex flex-wrap items-end gap-3 text-sm">
-            <input type="hidden" name="id" value={course.id} />
-            <select name="drip" defaultValue={drip} className="h-9 rounded-md border border-line-strong bg-surface px-2 text-sm text-ink">
-              <option value="">All lessons open at once</option>
-              {DRIP_DAYS.map((d) => (
-                <option key={d} value={String(d)}>
-                  {d === 0 ? 'One by one, when the one before is done' : `One by one, at least ${d} ${d === 1 ? 'day' : 'days'} apart`}
-                </option>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>#</TableHead>
+                <TableHead>Title</TableHead>
+                <TableHead>Video ID / URL</TableHead>
+                <TableHead>Completions</TableHead>
+                <TableHead className="text-right">Action</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {course.lessons.map((l) => (
+                <TableRow key={l.id}>
+                  <TableCell>{l.position}</TableCell>
+                  <TableCell>
+                    <div className="font-medium text-ink">{l.title}</div>
+                    {l.notes && <div className="text-xs text-ink-subtle">{l.notes}</div>}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs text-ink-muted">{l.videoId}</TableCell>
+                  <TableCell>{l._count.progress}</TableCell>
+                  <TableCell className="text-right">
+                    <form action={deleteLesson}>
+                      <input type="hidden" name="lessonId" value={l.id} />
+                      <Button type="submit" size="sm" variant="ghost" className="text-danger hover:bg-danger-soft">
+                        Remove
+                      </Button>
+                    </form>
+                  </TableCell>
+                </TableRow>
               ))}
-            </select>
-            <SubmitButton>Save</SubmitButton>
-          </form>
+              {course.lessons.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={5} className="text-ink-muted">No lessons added yet.</TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
         </CardContent>
       </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>Lessons</CardTitle>
-          <CardDescription>Paste a YouTube link (unlisted is fine). The number after each lesson is how many students finished it.</CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          {course.lessons.length > 0 && (
-            <ol className="flex flex-col divide-y divide-line text-sm">
-              {course.lessons.map((l, i) => (
-                <li key={l.id} className="flex items-center justify-between gap-3 py-2">
-                  <span>
-                    <span className="tabular-nums text-ink-subtle">{i + 1}.</span> <span className="font-medium text-ink">{l.title}</span>{' '}
-                    <span className="text-xs text-ink-subtle">· {l._count.progress} done</span>
-                  </span>
-                  <form action={removeLesson}>
-                    <input type="hidden" name="id" value={l.id} />
-                    <button type="submit" className={buttonVariants({ variant: 'ghost', size: 'sm' })}>
-                      Remove
-                    </button>
-                  </form>
-                </li>
-              ))}
-            </ol>
-          )}
-          <form action={addLesson} className="flex flex-col gap-3 border-t border-line pt-4">
-            <input type="hidden" name="courseId" value={course.id} />
-            <Field label="Lesson title">
-              <Input name="title" required maxLength={120} />
-            </Field>
-            <Field label="YouTube link">
-              <Input name="video" required placeholder="https://youtu.be/…" />
-            </Field>
-            <Field label="Notes (optional)">
-              <textarea name="notes" maxLength={2000} className={area} />
-            </Field>
-            <div>
-              <SubmitButton>Add lesson</SubmitButton>
-            </div>
-          </form>
-        </CardContent>
-      </Card>
-
-      <div>
-        <ConfirmAction action={deleteCourse} fields={{ id: course.id }} label="Delete course" question="Delete this course, its lessons and students’ progress?" confirmLabel="Delete" />
-      </div>
     </div>
   );
 }

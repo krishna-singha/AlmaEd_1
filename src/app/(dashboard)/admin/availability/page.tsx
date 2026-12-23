@@ -1,229 +1,343 @@
 import Link from 'next/link';
-import { prisma } from '@/lib/prisma';
-import { WEEKDAYS, dayBlocked, freeTeachers, toMin } from '@/lib/availability';
-import { subjectsByTeacher } from '@/lib/teacher-subjects';
-import { formatIstDayLabel, formatIstTime, istYmd } from '@/lib/ist';
-import { addHoliday, removeHoliday } from './actions';
-import { CLASS_MINUTES } from '@/lib/class-status';
+import { Role } from '@prisma/client';
+import { prisma } from '@/modules/platform/prisma';
+import { formatIstDay, fromIstDateTime } from '@/shared/ist';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Fold } from '@/components/ui/fold';
-import { Input, Select, SubmitButton } from '@/components/form';
-import { buttonVariants } from '@/components/ui/button';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { liveBatch } from '@/lib/workspace';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 
-type Search = { weekday?: string; time?: string; minutes?: string; subject?: string };
+const WEEKDAYS_ORDERED = [
+  { idx: 1, short: 'Mon' },
+  { idx: 2, short: 'Tue' },
+  { idx: 3, short: 'Wed' },
+  { idx: 4, short: 'Thu' },
+  { idx: 5, short: 'Fri' },
+  { idx: 6, short: 'Sat' },
+  { idx: 0, short: 'Sun' },
+];
 
-// Who can take a class at a weekly time: free hours the teachers marked, minus their batches'
-// weekly slots. Below, every teacher's week.
-export default async function AdminAvailabilityPage({ searchParams }: { searchParams: Search }) {
-  const weekday = Number(searchParams.weekday);
-  const time = searchParams.time ?? '';
-  const minutes = Math.min(Math.max(Number(searchParams.minutes) || CLASS_MINUTES, 15), 240);
-  const asked = Number.isInteger(weekday) && weekday >= 0 && weekday <= 6 && !Number.isNaN(toMin(time));
+const inputClass =
+  'h-9 rounded-md border border-line-strong bg-surface px-3 text-sm text-ink placeholder:text-ink-subtle focus:border-primary-600 focus:outline-none';
 
-  const today = istYmd(new Date());
-  const [teachers, windows, slots, holidays, leaves, upcoming, subjects] = await Promise.all([
-    prisma.user.findMany({ where: { role: 'TEACHER', isActive: true }, select: { id: true, name: true }, orderBy: { name: 'asc' } }),
-    prisma.teacherAvailability.findMany({ orderBy: [{ weekday: 'asc' }, { start: 'asc' }] }),
-    prisma.weeklySlot.findMany({ where: { batch: liveBatch() }, select: { weekday: true, time: true, batch: { select: { teacherId: true } } } }),
-    prisma.holiday.findMany({ where: { date: { gte: today } }, orderBy: { date: 'asc' } }),
-    prisma.teacherLeave.findMany({ where: { to: { gte: today } }, include: { teacher: { select: { name: true } } }, orderBy: { from: 'asc' } }),
-    prisma.class.findMany({
-      where: { status: 'SCHEDULED', scheduledAt: { gte: new Date(), lt: new Date(Date.now() + 60 * 864e5) }, batch: liveBatch() },
-      select: { id: true, scheduledAt: true, takenById: true, batchId: true, batch: { select: { name: true, teacherId: true } } },
-      orderBy: { scheduledAt: 'asc' },
+function toMinutes(hm: string): number {
+  const [h, m] = hm.split(':').map(Number);
+  return (h || 0) * 60 + (m || 0);
+}
+
+function formatCompact12(hm: string): string {
+  const [hRaw, mRaw] = hm.split(':').map(Number);
+  const h = hRaw ?? 0;
+  const m = mRaw ?? 0;
+  const period = h >= 12 ? 'p' : 'a';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return m === 0 ? `${h12}${period}` : `${h12}:${String(m).padStart(2, '0')}${period}`;
+}
+
+function todayIstYmd(): string {
+  return formatIstDay(new Date());
+}
+
+export default async function AdminAvailabilityPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ q?: string; day?: string; tab?: string }>;
+}) {
+  const { q = '', day = '', tab = 'teachers' } = await searchParams;
+  const activeRole = tab === 'students' ? 'students' : 'teachers';
+  const query = q.trim();
+  const filterDay = day !== '' && Number(day) >= 0 && Number(day) <= 6 ? Number(day) : null;
+  const todayYmd = todayIstYmd();
+
+  const targetRole = activeRole === 'students' ? Role.STUDENT : Role.TEACHER;
+
+  const [teachers, slots, leaves, upcomingClasses] = await Promise.all([
+    prisma.user.findMany({
+      where: {
+        role: targetRole,
+        isActive: true,
+        deletedAt: null,
+        ...(query ? { name: { contains: query, mode: 'insensitive' } } : {}),
+      },
+      select: { id: true, name: true },
+      orderBy: { name: 'asc' },
     }),
-    subjectsByTeacher(),
+    prisma.availability
+      .findMany({
+        where: { role: targetRole },
+        orderBy: [{ weekday: 'asc' }, { start: 'asc' }],
+      })
+      .then((rows) =>
+        rows.map((r) => ({ id: r.id, teacherId: r.userId, weekday: r.weekday, start: r.start, end: r.end })),
+      ),
+    prisma.leave
+      .findMany({
+        where: { role: targetRole, endDate: { gte: todayYmd } },
+        include: { user: { select: { id: true, name: true } } },
+        orderBy: { startDate: 'asc' },
+        take: 50,
+      })
+      .then((rows) =>
+        rows.map((r) => ({
+          id: r.id,
+          teacherId: r.userId,
+          startDate: r.startDate,
+          endDate: r.endDate,
+          note: r.note,
+          teacher: r.user,
+        })),
+      ),
+    prisma.class.findMany({
+      where: {
+        status: 'SCHEDULED',
+        scheduledAt: { gte: fromIstDateTime(todayYmd, '00:00') },
+      },
+      select: { teacherId: true, scheduledAt: true },
+    }),
   ]);
-  // Teachers' subjects (Admin → Teachers → a teacher), to find a free teacher for one subject.
-  const allSubjects = [...new Set([...subjects.values()].flat())].sort();
-  const subject = allSubjects.find((x) => x === searchParams.subject) ?? '';
-  const teaches = (id: string) => !subject || (subjects.get(id) ?? []).includes(subject);
-  // Upcoming classes (60 days) on a holiday or their teacher's leave, to move or cancel.
-  const clashes = upcoming.flatMap((c) => {
-    const why = dayBlocked(istYmd(c.scheduledAt), c.takenById ?? c.batch.teacherId, holidays, leaves);
-    return why ? [{ ...c, why }] : [];
-  });
-  const busy = slots.map((s) => ({ teacherId: s.batch.teacherId, weekday: s.weekday, time: s.time }));
-  const free = asked ? freeTeachers(windows, busy, weekday, time, minutes, CLASS_MINUTES) : null;
-  const hours = (teacherId: string, day: number) =>
-    windows
-      .filter((w) => w.teacherId === teacherId && w.weekday === day)
-      .map((w) => `${w.start}–${w.end}`)
-      .join(', ');
+
+  const slotsByTeacher = new Map<string, typeof slots>();
+  for (const s of slots) {
+    const arr = slotsByTeacher.get(s.teacherId) ?? [];
+    arr.push(s);
+    slotsByTeacher.set(s.teacherId, arr);
+  }
+
+  const filteredTeachers =
+    filterDay !== null
+      ? teachers.filter((t) => (slotsByTeacher.get(t.id) ?? []).some((s) => s.weekday === filterDay))
+      : teachers;
+
+  const totalMinutes = slots.reduce((sum, s) => sum + Math.max(0, toMinutes(s.end) - toMinutes(s.start)), 0);
+  const totalHoursLabel = (totalMinutes / 60).toFixed(1).replace(/\.0$/, '');
+  const teachersWithSlots = new Set(slots.map((s) => s.teacherId)).size;
+
+  const leaveConflictsCount = leaves.filter((l) =>
+    upcomingClasses.some((c) => {
+      if (c.teacherId !== l.teacherId) return false;
+      const d = formatIstDay(c.scheduledAt);
+      return l.startDate <= d && d <= l.endDate;
+    }),
+  ).length;
 
   return (
-    <div className="flex flex-col gap-6">
-      <PageHeader title="Availability" description="Find a teacher for a new batch time, and keep holidays and leave in view. Times in IST." />
+    <div className="space-y-6">
+      <PageHeader
+        title={activeRole === 'students' ? 'Student availability & leaves' : 'Teacher availability & leaves'}
+        description={`Read-only overview of ${activeRole === 'students' ? 'student-submitted' : 'teacher-submitted'} weekly availability (IST) and upcoming leaves.`}
+        action={
+          <div className="flex items-center gap-1 rounded-lg border border-line bg-surface p-1 text-xs">
+            <Link
+              href="/admin/availability?tab=teachers"
+              className={`rounded-md px-2.5 py-1 font-medium ${
+                activeRole === 'teachers' ? 'bg-primary-600 text-white' : 'text-ink-muted hover:text-ink'
+              }`}
+            >
+              Teachers
+            </Link>
+            <Link
+              href="/admin/availability?tab=students"
+              className={`rounded-md px-2.5 py-1 font-medium ${
+                activeRole === 'students' ? 'bg-primary-600 text-white' : 'text-ink-muted hover:text-ink'
+              }`}
+            >
+              Students
+            </Link>
+          </div>
+        }
+      />
 
+      {/* Summary Strip */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <Card>
+          <CardContent>
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Total Weekly Hours</div>
+            <div className="mt-1.5 text-2xl font-bold text-ink">{totalHoursLabel} hrs</div>
+            <div className="mt-1 text-xs text-ink-muted">{teachersWithSlots} teachers with open slots</div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent>
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Upcoming Leaves</div>
+            <div className="mt-1.5 text-2xl font-bold text-warning">{leaves.length}</div>
+            <div className="mt-1 text-xs text-ink-muted">Active or scheduled</div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent>
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Leave Conflicts</div>
+            <div className={`mt-1.5 text-2xl font-bold ${leaveConflictsCount > 0 ? 'text-danger' : 'text-emerald-600'}`}>
+              {leaveConflictsCount}
+            </div>
+            <div className="mt-1 text-xs text-ink-muted">Leaves overlapping scheduled classes</div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Filter Bar */}
+      <form method="GET" className="flex flex-wrap items-center gap-3">
+        <input type="hidden" name="tab" value={activeRole} />
+        <input
+          name="q"
+          defaultValue={query}
+          placeholder="Search teacher name…"
+          className={`w-60 ${inputClass}`}
+        />
+        <select name="day" defaultValue={day} className={inputClass}>
+          <option value="">Available any day</option>
+          {WEEKDAYS_ORDERED.map((d) => (
+            <option key={d.idx} value={d.idx}>
+              Free on {d.short}
+            </option>
+          ))}
+        </select>
+        <Button type="submit" size="sm">Filter</Button>
+        {(query || day) && (
+          <Link href="/admin/availability" className="text-xs font-medium text-ink-muted hover:underline">
+            Clear
+          </Link>
+        )}
+      </form>
+
+      {/* Scalable Weekly Availability Matrix */}
       <Card>
         <CardHeader>
-          <CardTitle>Who is free?</CardTitle>
-          <CardDescription>Teachers whose free hours cover the class and who have no batch class at that time, optionally for one subject.</CardDescription>
+          <CardTitle>
+            Weekly availability matrix ({filteredTeachers.length} {activeRole === 'students' ? 'students' : 'teachers'})
+          </CardTitle>
         </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          <form className="flex flex-wrap items-end gap-3 text-sm">
-            <label className="flex flex-col gap-1">
-              Day
-              <Select name="weekday" defaultValue={asked ? String(weekday) : '1'}>
-                {WEEKDAYS.map((d, i) => (
-                  <option key={d} value={i}>
-                    {d}
-                  </option>
-                ))}
-              </Select>
-            </label>
-            <label className="flex flex-col gap-1">
-              Time
-              <Input type="time" name="time" required defaultValue={time || '17:00'} />
-            </label>
-            <label className="flex flex-col gap-1">
-              Minutes
-              <Input type="number" name="minutes" min={15} max={240} step={15} defaultValue={minutes} className="w-24" />
-            </label>
-            {allSubjects.length > 0 && (
-              <label className="flex flex-col gap-1">
-                Subject
-                <Select name="subject" defaultValue={subject}>
-                  <option value="">Any</option>
-                  {allSubjects.map((x) => (
-                    <option key={x} value={x}>
-                      {x}
-                    </option>
-                  ))}
-                </Select>
-              </label>
-            )}
-            <button type="submit" className={buttonVariants({ variant: 'primary', size: 'sm' })}>
-              Find
-            </button>
-          </form>
-          {free &&
-            (teachers.filter((t) => free.has(t.id) && teaches(t.id)).length === 0 ? (
-              <p className="text-sm text-ink-muted">Nobody{subject ? ` who teaches ${subject}` : ''} is free then.</p>
-            ) : (
-              <ul className="flex flex-wrap gap-2 text-sm">
-                {teachers
-                  .filter((t) => free.has(t.id) && teaches(t.id))
-                  .map((t) => (
-                    <li key={t.id} className="rounded-md border border-success-line bg-success-soft px-2.5 py-1 font-medium text-ink">
-                      {t.name}
-                      {subjects.get(t.id)?.length ? <span className="font-normal text-ink-muted"> · {subjects.get(t.id)!.join(', ')}</span> : null}
-                    </li>
-                  ))}
-              </ul>
-            ))}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Teachers’ free hours</CardTitle>
-        </CardHeader>
-        <CardContent className="overflow-x-auto">
+        <CardContent>
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Teacher</TableHead>
-                {WEEKDAYS.map((d) => (
-                  <TableHead key={d}>{d.slice(0, 3)}</TableHead>
+                <TableHead>{activeRole === 'students' ? 'Student' : 'Teacher'}</TableHead>
+                {WEEKDAYS_ORDERED.map((d) => (
+                  <TableHead key={d.idx}>{d.short}</TableHead>
                 ))}
+                <TableHead className="text-right">Total</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {teachers.map((t) => (
-                <TableRow key={t.id}>
-                  <TableCell className="font-medium">{t.name}</TableCell>
-                  {WEEKDAYS.map((d, i) => (
-                    <TableCell key={d} className="whitespace-nowrap tabular-nums text-xs text-ink-muted">
-                      {hours(t.id, i) || '—'}
+              {filteredTeachers.map((teacher) => {
+                const tSlots = slotsByTeacher.get(teacher.id) ?? [];
+                const tMin = tSlots.reduce(
+                  (sum, s) => sum + Math.max(0, toMinutes(s.end) - toMinutes(s.start)),
+                  0,
+                );
+                const tHours = (tMin / 60).toFixed(1).replace(/\.0$/, '');
+
+                return (
+                  <TableRow key={teacher.id}>
+                    <TableCell>
+                      <Link
+                        href={
+                          activeRole === 'students'
+                            ? `/admin/students/${teacher.id}`
+                            : `/admin/teachers/${teacher.id}`
+                        }
+                        className="font-medium text-primary-600 hover:underline"
+                      >
+                        {teacher.name}
+                      </Link>
                     </TableCell>
-                  ))}
+                    {WEEKDAYS_ORDERED.map((d) => {
+                      const daySlots = tSlots.filter((s) => s.weekday === d.idx);
+                      return (
+                        <TableCell key={d.idx} className="align-top">
+                          {daySlots.length === 0 ? (
+                            <span className="text-xs text-ink-subtle">—</span>
+                          ) : (
+                            <div className="flex flex-col gap-1">
+                              {daySlots.map((s) => (
+                                <span
+                                  key={s.id}
+                                  className="inline-block rounded bg-primary-600/10 px-1.5 py-0.5 text-[11px] font-medium text-primary-700"
+                                >
+                                  {formatCompact12(s.start)}–{formatCompact12(s.end)}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </TableCell>
+                      );
+                    })}
+                    <TableCell className="text-right">
+                      <Badge variant={tSlots.length > 0 ? 'info' : 'neutral'}>{tHours}h</Badge>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+              {filteredTeachers.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={9} className="text-ink-muted">
+                    No teachers match the selected filters.
+                  </TableCell>
                 </TableRow>
-              ))}
+              )}
             </TableBody>
           </Table>
         </CardContent>
       </Card>
 
+      {/* Upcoming Leaves */}
       <Card>
         <CardHeader>
-          <CardTitle>Classes on holidays or leave</CardTitle>
-          <CardDescription>Upcoming classes (next 60 days) that fall on a holiday or their teacher’s leave. Open the batch to move or cancel them.</CardDescription>
+          <CardTitle>Upcoming teacher leaves ({leaves.length})</CardTitle>
         </CardHeader>
         <CardContent>
-          {clashes.length === 0 ? (
-            <p className="text-sm text-ink-muted">None.</p>
-          ) : (
-            <ul className="flex flex-col divide-y divide-line text-sm">
-              {clashes.map((c) => (
-                <li key={c.id} className="flex items-center justify-between gap-3 py-2.5">
-                  <span>
-                    <span className="font-medium text-ink">{c.batch.name}</span>{' '}
-                    <span className="text-ink-muted">
-                      {formatIstDayLabel(c.scheduledAt)}, {formatIstTime(c.scheduledAt)}
-                    </span>{' '}
-                    <span className="text-warning">· {c.why}</span>
-                  </span>
-                  <Link href={`/admin/batches/${c.batchId}`} className={buttonVariants({ variant: 'ghost', size: 'sm' })}>
-                    Open batch
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          )}
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Teacher</TableHead>
+                <TableHead>Dates</TableHead>
+                <TableHead>Reason</TableHead>
+                <TableHead>Class conflicts</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {leaves.map((l) => {
+                const conflicts = upcomingClasses.filter((c) => {
+                  if (c.teacherId !== l.teacherId) return false;
+                  const d = formatIstDay(c.scheduledAt);
+                  return l.startDate <= d && d <= l.endDate;
+                }).length;
+
+                return (
+                  <TableRow key={l.id}>
+                    <TableCell>
+                      <Link
+                        href={`/admin/teachers/${l.teacher.id}`}
+                        className="font-medium text-primary-600 hover:underline"
+                      >
+                        {l.teacher.name}
+                      </Link>
+                    </TableCell>
+                    <TableCell>
+                      {l.startDate === l.endDate ? l.startDate : `${l.startDate} → ${l.endDate}`}
+                    </TableCell>
+                    <TableCell className="text-xs text-ink-muted">{l.note ?? '—'}</TableCell>
+                    <TableCell>
+                      {conflicts > 0 ? (
+                        <Badge variant="danger">{conflicts} scheduled</Badge>
+                      ) : (
+                        <Badge variant="success">None</Badge>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+              {leaves.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={4} className="text-ink-muted">
+                    No upcoming teacher leaves.
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
         </CardContent>
       </Card>
-
-      <div className="grid gap-6 lg:grid-cols-2">
-      <Fold title="Holidays" description={<>Days nobody teaches. Classes can’t be moved onto them.</>}>
-        <form action={addHoliday} className="flex flex-wrap items-end gap-3 text-sm">
-          <label className="flex flex-col gap-1">
-            Date
-            <Input type="date" name="date" required />
-          </label>
-          <label className="flex min-w-40 flex-1 flex-col gap-1">
-            Name
-            <Input name="name" required maxLength={80} placeholder="e.g. Diwali" />
-          </label>
-          <SubmitButton>Add</SubmitButton>
-        </form>
-        {holidays.length > 0 && (
-          <ul className="flex flex-col divide-y divide-line border-t border-line text-sm">
-            {holidays.map((h) => (
-              <li key={h.id} className="flex items-center justify-between py-2">
-                <span>
-                  <span className="tabular-nums text-ink-muted">{h.date}</span> <span className="font-medium text-ink">{h.name}</span>
-                </span>
-                <form action={removeHoliday}>
-                  <input type="hidden" name="id" value={h.id} />
-                  <button type="submit" className={buttonVariants({ variant: 'ghost', size: 'sm' })}>
-                    Remove
-                  </button>
-                </form>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Fold>
-      <Fold title="Teachers’ leave" description={<>Teachers add these on their Availability page.</>}>
-        {leaves.length === 0 ? (
-          <p className="text-sm text-ink-muted">No upcoming leave.</p>
-        ) : (
-          <ul className="flex flex-col divide-y divide-line text-sm">
-            {leaves.map((l) => (
-              <li key={l.id} className="py-2">
-                <span className="font-medium text-ink">{l.teacher.name}</span>{' '}
-                <span className="tabular-nums text-ink-muted">{l.from === l.to ? l.from : `${l.from} to ${l.to}`}</span>
-                {l.note && <span className="text-ink-subtle"> · {l.note}</span>}
-              </li>
-            ))}
-          </ul>
-        )}
-      </Fold>
-      </div>
     </div>
   );
 }

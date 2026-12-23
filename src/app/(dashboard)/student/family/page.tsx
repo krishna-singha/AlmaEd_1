@@ -1,111 +1,212 @@
-import Link from 'next/link';
-import { auth } from '@/lib/auth';
-import { prisma } from '@/lib/prisma';
-import { siblingIds } from '@/lib/family';
-import { formatIstDay } from '@/lib/ist';
-import { formatRupees, getUpiId, upiPayLink } from '@/lib/upi';
-import { markIPaid } from '../payments/actions';
+import { revalidatePath } from 'next/cache';
+import { redirect } from 'next/navigation';
+import { ConsentMethod, type ConsentPurpose } from '@prisma/client';
+import { auth } from '@/modules/identity/auth';
+import { requireRole } from '@/modules/identity/guards';
+import {
+  CONSENT_NOTICE_VERSION,
+  CONSENT_PURPOSE_INFO,
+  captureConsentRequestMeta,
+  grantConsent,
+} from '@/modules/identity/consent';
+import { prisma } from '@/modules/platform/prisma';
+import { isUserMinor } from '@/modules/identity/age';
+import { recordAudit } from '@/modules/platform/audit';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { ClassRow } from '@/components/class-row';
-import { timeZonesOf } from '@/lib/time-zone';
 import { Badge } from '@/components/ui/badge';
-import { buttonVariants } from '@/components/ui/button';
+import { Button } from '@/components/ui/button';
 
-// For parents with more than one child at AlmaEd: the other children's next classes and fees,
-// from any one child's login. Admin links siblings on the Students page.
 export default async function StudentFamilyPage() {
   const session = await auth();
-  const ids = await siblingIds(session!.user.id);
-  const tz = (await timeZonesOf([session!.user.id])).get(session!.user.id);
-  const [siblings, upiId] = await Promise.all([
-    prisma.user.findMany({
-      where: { id: { in: ids }, isActive: true },
-      orderBy: { name: 'asc' },
-      select: {
-        id: true,
-        name: true,
-        batchMemberships: {
-          where: { batch: { archivedAt: null } },
-          select: {
-            batch: {
-              select: {
-                name: true,
-                meetLink: true,
-                classes: { where: { status: 'SCHEDULED', scheduledAt: { gte: new Date() } }, orderBy: { scheduledAt: 'asc' }, take: 2, include: { location: true } },
-              },
-            },
-          },
-        },
-        paymentsAsStudent: { where: { status: 'PENDING' }, include: { dueDate: true }, orderBy: { createdAt: 'asc' } },
-      },
+  if (!session?.user?.id) redirect('/login');
+
+  const [student, guardians, consents, reports] = await Promise.all([
+    prisma.user.findUnique({
+      where: { id: session.user.id },
+      select: { dateOfBirth: true, role: true },
     }),
-    getUpiId(),
+    prisma.guardianStudent.findMany({
+      where: { studentId: session.user.id },
+      include: { guardian: { select: { name: true, email: true, phone: true } } },
+    }),
+    prisma.consent.findMany({
+      where: { studentId: session.user.id, withdrawnAt: null },
+      include: { guardian: { select: { name: true } } },
+      orderBy: { grantedAt: 'desc' },
+    }),
+    prisma.progressReport.findMany({
+      where: { studentId: session.user.id },
+      orderBy: { month: 'desc' },
+      take: 12,
+    }),
   ]);
 
+  const isMinor = isUserMinor(student?.dateOfBirth, student?.role);
+  const activeByPurpose = new Map(consents.map((c) => [c.purpose, c]));
+
+  async function grantSelfConsent(formData: FormData) {
+    'use server';
+    const actor = await requireRole('STUDENT');
+    const purpose = String(formData.get('purpose') ?? '') as ConsentPurpose;
+    if (!CONSENT_PURPOSE_INFO.some((p) => p.purpose === purpose)) return;
+
+    const cur = await prisma.user.findUnique({
+      where: { id: actor.id },
+      select: { dateOfBirth: true, role: true },
+    });
+    if (!cur || isUserMinor(cur.dateOfBirth, cur.role)) return;
+
+    const meta = await captureConsentRequestMeta();
+    await prisma.$transaction(async (tx) => {
+      await grantConsent(tx, {
+        studentId: actor.id,
+        guardianId: actor.id,
+        purpose,
+        noticeVersion: CONSENT_NOTICE_VERSION,
+        method: ConsentMethod.WEB_CHECKBOX,
+        ...meta,
+      });
+      await recordAudit(
+        tx,
+        actor.id,
+        'consent.granted',
+        `Adult student self-granted ${purpose} consent (${CONSENT_NOTICE_VERSION})`,
+      );
+    });
+    revalidatePath('/student/family');
+  }
+
+  async function withdrawSelfConsent(formData: FormData) {
+    'use server';
+    const actor = await requireRole('STUDENT');
+    const consentId = String(formData.get('consentId') ?? '');
+    if (!consentId) return;
+
+    const cur = await prisma.user.findUnique({
+      where: { id: actor.id },
+      select: { dateOfBirth: true, role: true },
+    });
+    if (!cur || isUserMinor(cur.dateOfBirth, cur.role)) return;
+
+    await prisma.$transaction(async (tx) => {
+      const updated = await tx.consent.updateMany({
+        where: { id: consentId, studentId: actor.id, withdrawnAt: null },
+        data: { withdrawnAt: new Date() },
+      });
+      if (updated.count > 0) {
+        await recordAudit(tx, actor.id, 'consent.withdrawn', `Adult student withdrew consent ${consentId}`);
+      }
+    });
+    revalidatePath('/student/family');
+  }
+
   return (
-    <div className="flex max-w-2xl flex-col gap-4">
-      <PageHeader title="Family" description="Your other children at AlmaEd: their next classes and fees. Times are in IST." />
-      {siblings.length === 0 && <p className="text-sm text-ink-subtle">No other children are linked to this account. Ask AlmaEd to link them.</p>}
-      {siblings.map((s) => (
-        <Card key={s.id}>
+    <div className="space-y-6">
+      <PageHeader
+        title="Family, Consents & Progress Reports"
+        description="Linked guardians, DPDP privacy consents, and monthly progress reports."
+      />
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        <Card>
           <CardHeader>
-            <CardTitle>{s.name}</CardTitle>
+            <CardTitle>Linked guardians ({guardians.length})</CardTitle>
           </CardHeader>
-          <CardContent className="flex flex-col gap-4">
-            {s.batchMemberships.map(({ batch }) => (
-              <div key={batch.name}>
-                <p className="text-sm font-medium text-ink">{batch.name}</p>
-                {batch.classes.length === 0 ? (
-                  <p className="text-sm text-ink-subtle">No upcoming classes scheduled.</p>
-                ) : (
-                  <ul className="flex flex-col divide-y divide-line">
-                    {batch.classes.map((cls) => (
-                      <ClassRow key={cls.id} cls={cls} batchMeetLink={batch.meetLink} place={cls.location?.address} tz={tz} />
-                    ))}
-                  </ul>
-                )}
-              </div>
-            ))}
-            {s.paymentsAsStudent.map((p) => (
-              <div key={p.id} className="flex flex-col gap-2 border-t border-line pt-3 text-sm">
-                <p className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold tabular-nums text-ink">{formatRupees(Number(p.amount))}</span>
-                  <span className="text-ink-subtle">
-                    {p.note ? `${p.note} · ` : ''}
-                    {p.dueDate ? `due by ${formatIstDay(p.dueDate.dueAt)}` : `requested ${formatIstDay(p.createdAt)}`}
-                  </span>
-                  {p.parentPaidAt ? <Badge variant="info">Checking</Badge> : <Badge variant="warning">Pending</Badge>}
-                </p>
-                {!p.parentPaidAt && (
-                  <form action={markIPaid} className="flex flex-wrap items-center gap-2">
-                    <input type="hidden" name="paymentId" value={p.id} />
-                    {upiId && (
-                      <a href={upiPayLink(upiId, Number(p.amount), p.note ?? 'AlmaEd fees')} className={buttonVariants({ size: 'sm' })}>
-                        Pay with UPI app
-                      </a>
-                    )}
-                    <input
-                      name="reference"
-                      placeholder="UPI reference (optional)"
-                      aria-label="UPI reference (optional)"
-                      maxLength={100}
-                      className="h-9 min-w-[10rem] flex-1 rounded-md border border-line-strong bg-surface px-3 text-sm text-ink placeholder:text-ink-subtle focus:border-primary-500 focus:outline-none"
-                    />
-                    <button type="submit" className={buttonVariants({ variant: 'secondary', size: 'sm' })}>
-                      I’ve paid
-                    </button>
-                  </form>
-                )}
-              </div>
-            ))}
-            {upiId && s.paymentsAsStudent.some((p) => !p.parentPaidAt) && <p className="text-xs text-ink-subtle">UPI ID: {upiId}. Receipts are on {s.name.split(' ')[0]}’s own Fees page.</p>}
+          <CardContent className="space-y-2 text-sm">
+            {guardians.length === 0 ? (
+              <p className="text-ink-muted">No guardians linked to your account yet.</p>
+            ) : (
+              guardians.map((g) => (
+                <div key={g.guardianId} className="flex items-center justify-between rounded-lg border border-line px-3 py-2">
+                  <div>
+                    <div className="font-medium text-ink">{g.guardian.name}</div>
+                    <div className="text-xs text-ink-subtle">
+                      {g.relationship ?? 'Guardian'} · {g.guardian.email}
+                    </div>
+                  </div>
+                  <Badge variant={g.verifiedAt ? 'success' : 'warning'}>
+                    {g.verifiedAt ? 'Verified' : 'Pending'}
+                  </Badge>
+                </div>
+              ))
+            )}
           </CardContent>
         </Card>
-      ))}
-      <Link href="/student" className="text-sm font-medium text-primary-600 hover:underline">
-        Back to my classes
-      </Link>
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between gap-2">
+            <CardTitle>DPDP Consents ({consents.length}/4)</CardTitle>
+            <Badge variant={isMinor ? 'neutral' : 'info'}>
+              {isMinor ? 'Managed by guardian' : 'Self-managed'}
+            </Badge>
+          </CardHeader>
+          <CardContent className="space-y-2.5 text-sm">
+            {CONSENT_PURPOSE_INFO.map((item) => {
+              const active = activeByPurpose.get(item.purpose);
+              return (
+                <div
+                  key={item.purpose}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line px-3 py-2.5"
+                >
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-ink">{item.title}</span>
+                      <Badge variant={active ? 'success' : 'warning'}>
+                        {active ? 'Active' : 'Not granted'}
+                      </Badge>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-ink-muted">{item.description}</p>
+                  </div>
+
+                  {!isMinor && (
+                    <div>
+                      {active ? (
+                        <form action={withdrawSelfConsent}>
+                          <input type="hidden" name="consentId" value={active.id} />
+                          <Button type="submit" size="sm" variant="outline" className="text-danger hover:bg-danger-soft">
+                            Withdraw
+                          </Button>
+                        </form>
+                      ) : (
+                        <form action={grantSelfConsent}>
+                          <input type="hidden" name="purpose" value={item.purpose} />
+                          <Button type="submit" size="sm">
+                            Agree &amp; Grant
+                          </Button>
+                        </form>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </CardContent>
+        </Card>
+      </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Monthly progress reports ({reports.length})</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3 text-sm">
+          {reports.length === 0 ? (
+            <p className="text-ink-muted">No monthly progress reports sent yet.</p>
+          ) : (
+            reports.map((r) => (
+              <div key={r.month} className="rounded-lg border border-line p-4">
+                <div className="mb-1 flex items-center justify-between">
+                  <span className="font-semibold text-ink">{r.month}</span>
+                  <span className="text-xs text-ink-subtle">
+                    Sent {r.sentAt.toLocaleDateString('en-IN')}
+                  </span>
+                </div>
+                <p className="whitespace-pre-line text-xs text-ink-muted">{r.body}</p>
+              </div>
+            ))
+          )}
+        </CardContent>
+      </Card>
     </div>
   );
 }

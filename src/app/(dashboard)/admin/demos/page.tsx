@@ -1,261 +1,126 @@
-import { prisma } from '@/lib/prisma';
-import { getInactiveUserIds } from '@/lib/user-status';
-import { DEMO_INCLUDE, demoPeople } from '@/lib/demo';
-import { formatIstDayLabel, formatIstTime, startOfTodayIst } from '@/lib/ist';
-import { Fold } from '@/components/ui/fold';
+import { revalidatePath } from 'next/cache';
+import { type DemoStatus } from '@prisma/client';
+import { requireRole } from '@/modules/identity/guards';
+import { prisma } from '@/modules/platform/prisma';
+import { recordAudit } from '@/modules/platform/audit';
+import { formatIstDay, formatIstTime } from '@/shared/ist';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card';
-import { Table, TableHeader, TableRow, TableHead, TableBody, TableCell } from '@/components/ui/table';
+import { Card, CardContent } from '@/components/ui/card';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
-import { EmptyState } from '@/components/ui/empty-state';
-import { buttonVariants } from '@/components/ui/button';
-import { CalendarIcon, VideoIcon } from '@/components/ui/icons';
-import { ConfirmAction } from '@/components/confirm-action';
-import { cancelDemo } from './actions';
-import { closeDemoRequest, createBookingLink, toggleBookingLink } from '@/lib/demo-request-actions';
-import { Input, Select, SubmitButton } from '@/components/form';
-import { ScheduleDemoForm } from './schedule-demo-form';
-import { DemoTeacherForm } from './demo-teacher-form';
+import { Button } from '@/components/ui/button';
 
-// Admin → Demo classes: one-off demo classes with demo teachers and (often new) students, kept
-// apart from batches and real teachers. Confirmation when booked, reminder 30 minutes before.
-export default async function DemosPage() {
-  const today = startOfTodayIst();
-  const [teachers, allStudents, upcoming, past, requests] = await Promise.all([
-    prisma.demoTeacher.findMany({ orderBy: { name: 'asc' }, include: { _count: { select: { demos: true } } } }),
-    prisma.user.findMany({ where: { role: 'STUDENT' }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
-    prisma.demoClass.findMany({ where: { scheduledAt: { gte: today }, status: 'SCHEDULED' }, orderBy: { scheduledAt: 'asc' }, include: DEMO_INCLUDE }),
-    prisma.demoClass.findMany({
-      where: { OR: [{ scheduledAt: { lt: today } }, { status: { not: 'SCHEDULED' } }] },
-      orderBy: { scheduledAt: 'desc' },
-      take: 20,
-      include: DEMO_INCLUDE,
-    }),
-    prisma.demoRequest.findMany({ where: { status: 'NEW' }, orderBy: { createdAt: 'asc' } }),
-  ]);
-  const inactive = await getInactiveUserIds(allStudents.map((s) => s.id));
-  const students = allStudents.filter((s) => !inactive.has(s.id));
-  // Booking links and their hosts (tables from additive SQL: missing ones count as none).
-  const [links, realTeachers, viaLink] = await Promise.all([
-    prisma.bookingLink.findMany({ orderBy: { createdAt: 'desc' } }).catch(() => []),
-    prisma.user.findMany({ where: { role: 'TEACHER', isActive: true }, orderBy: { name: 'asc' }, select: { id: true, name: true } }),
-    prisma.bookingLinkRequest.findMany({ where: { requestId: { in: requests.map((r) => r.id) } } }).catch(() => []),
-  ]);
-  const teacherName = new Map(realTeachers.map((t) => [t.id, t.name]));
-  const hostOf = new Map(viaLink.map((v) => [v.requestId, v.teacherId && teacherName.get(v.teacherId)]));
-  const site = (process.env.NEXTAUTH_URL || '').replace(/\/$/, '');
+const STATUSES: DemoStatus[] = ['NEW', 'CONTACTED', 'SCHEDULED', 'CONVERTED', 'CLOSED'];
+
+export default async function AdminDemosPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ status?: string }>;
+}) {
+  const { status } = await searchParams;
+  const activeFilter = STATUSES.includes(status as DemoStatus) ? (status as DemoStatus) : undefined;
+
+  const demos = await prisma.demoRequest.findMany({
+    where: activeFilter ? { status: activeFilter } : undefined,
+    orderBy: { createdAt: 'desc' },
+    take: 50,
+  });
+
+  async function updateDemoStatus(formData: FormData) {
+    'use server';
+    const actor = await requireRole('ADMIN');
+    const id = String(formData.get('id') ?? '');
+    const nextStatus = String(formData.get('status') ?? '') as DemoStatus;
+    if (!id || !STATUSES.includes(nextStatus)) return;
+
+    await prisma.$transaction(async (tx) => {
+      await tx.demoRequest.update({ where: { id }, data: { status: nextStatus } });
+      await recordAudit(tx, actor.id, 'demo.status_updated', `Demo ${id} -> ${nextStatus}`);
+    });
+    revalidatePath('/admin/demos');
+    revalidatePath('/admin');
+  }
 
   return (
-    <div className="flex flex-col gap-6">
-      <PageHeader title="Demo classes" description="One-off demo classes, kept apart from batches and your real teachers." />
+    <div className="space-y-6">
+      <PageHeader title="Demo Leads" description="Track and convert incoming demo requests from /book." />
 
-      {requests.length > 0 && (
-        <Card>
-          <CardHeader>
-            <CardTitle>
-              Requests from the website <span className="font-normal text-ink-subtle">({requests.length})</span>
-            </CardTitle>
-            <CardDescription>Asked for on the public /book page or a booking link. Book the demo with Schedule a demo below, then mark the request done.</CardDescription>
-          </CardHeader>
-          <CardContent>
-            <ul className="flex flex-col divide-y divide-line text-sm">
-              {requests.map((r) => (
-                <li key={r.id} className="flex items-center justify-between gap-3 py-2.5">
-                  <span>
-                    <span className="font-medium text-ink">{r.studentName}</span>{r.grade && <span className="text-ink-muted"> · {r.grade}</span>}{' '}
-                    <span className="text-ink-muted">
-                      · {r.phone}
-                      {r.email && ` · ${r.email}`} · {r.slot ? `${formatIstDayLabel(r.slot)}, ${formatIstTime(r.slot)}` : 'Call them'}
-                    </span>
-                    {r.note && <span className="block text-xs text-ink-subtle">{r.note}</span>}
-                    {hostOf.get(r.id) && <span className="block text-xs text-ink-subtle">Given to {hostOf.get(r.id)}</span>}
-                  </span>
-                  <form action={closeDemoRequest}>
-                    <input type="hidden" name="id" value={r.id} />
-                    <button type="submit" className={buttonVariants({ variant: 'ghost', size: 'sm' })}>
-                      Mark done
-                    </button>
-                  </form>
-                </li>
-              ))}
-            </ul>
-          </CardContent>
-        </Card>
-      )}
+      <div className="flex flex-wrap gap-2">
+        <a
+          href="/admin/demos"
+          className={`rounded-full px-3 py-1 text-xs font-medium ${!activeFilter ? 'bg-primary-600 text-white' : 'border border-line bg-surface text-ink-muted hover:text-ink'}`}
+        >
+          All
+        </a>
+        {STATUSES.map((s) => (
+          <a
+            key={s}
+            href={`/admin/demos?status=${s}`}
+            className={`rounded-full px-3 py-1 text-xs font-medium ${activeFilter === s ? 'bg-primary-600 text-white' : 'border border-line bg-surface text-ink-muted hover:text-ink'}`}
+          >
+            {s}
+          </a>
+        ))}
+      </div>
 
       <Card>
-        <CardHeader>
-          <CardTitle>
-            Upcoming <span className="font-normal text-ink-subtle">({upcoming.length})</span>
-          </CardTitle>
-        </CardHeader>
         <CardContent>
-          {upcoming.length === 0 ? (
-            <EmptyState icon={<CalendarIcon className="h-8 w-8" />} title="No demo classes scheduled" />
+          {demos.length === 0 ? (
+            <p className="py-6 text-center text-sm text-ink-subtle">No demo requests found.</p>
           ) : (
-            <DemoTable demos={upcoming} />
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Student</TableHead>
+                  <TableHead>Contact</TableHead>
+                  <TableHead>Grade</TableHead>
+                  <TableHead>Preferred Slot</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Update</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {demos.map((d) => (
+                  <TableRow key={d.id}>
+                    <TableCell>
+                      <div className="font-medium text-ink">{d.studentName}</div>
+                      {d.note && <div className="max-w-xs truncate text-xs text-ink-subtle" title={d.note}>{d.note}</div>}
+                    </TableCell>
+                    <TableCell>
+                      <div>{d.phone}</div>
+                      {d.email && <div className="text-xs text-ink-subtle">{d.email}</div>}
+                    </TableCell>
+                    <TableCell>{d.grade ?? '—'}</TableCell>
+                    <TableCell>
+                      {d.slot ? `${formatIstDay(d.slot)} · ${formatIstTime(d.slot)}` : 'Call requested'}
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant={d.status === 'CONVERTED' ? 'success' : d.status === 'NEW' ? 'info' : 'neutral'}>
+                        {d.status}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      <form action={updateDemoStatus} className="flex items-center gap-1.5">
+                        <input type="hidden" name="id" value={d.id} />
+                        <select
+                          name="status"
+                          defaultValue={d.status}
+                          className="h-8 rounded border border-line-strong bg-surface px-2 text-xs text-ink"
+                        >
+                          {STATUSES.map((s) => (
+                            <option key={s} value={s}>{s}</option>
+                          ))}
+                        </select>
+                        <Button type="submit" variant="secondary" size="sm">Save</Button>
+                      </form>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
           )}
         </CardContent>
       </Card>
-
-      <Fold title="Schedule a demo">
-        <ScheduleDemoForm teachers={teachers.map((t) => ({ id: t.id, name: t.name }))} students={students} />
-      </Fold>
-
-      {past.length > 0 && (
-        <Fold title={<>Past and cancelled <span className="font-normal text-ink-subtle">({past.length})</span></>}>
-          <DemoTable demos={past} past />
-        </Fold>
-      )}
-
-      <Fold title="Booking links" description={<>Public booking pages with their own title and length, such as a parent consultation or a JEE demo. Families pick from the chosen teachers&rsquo; free times; each request goes to one of them in turn and lands in Requests at the top.</>}>
-        {links.length > 0 && (
-          <ul className="flex flex-col divide-y divide-line">
-            {links.map((l) => (
-              <li key={l.id} className="flex flex-wrap items-center justify-between gap-2 py-2">
-                <span className="min-w-0">
-                  <span className={`font-medium ${l.active ? 'text-ink' : 'text-ink-subtle line-through'}`}>{l.title}</span>
-                  <span className="text-ink-muted">
-                    {' '}
-                    · {l.minutes} min · {l.teacherIds.length ? l.teacherIds.map((id) => teacherName.get(id) ?? 'removed teacher').join(', ') : 'any teacher'}
-                  </span>
-                  <span className="block break-all text-xs text-ink-subtle">
-                    {site}/book?link={l.slug}
-                  </span>
-                </span>
-                <form action={toggleBookingLink}>
-                  <input type="hidden" name="id" value={l.id} />
-                  <button type="submit" className={buttonVariants({ variant: 'ghost', size: 'sm' })}>
-                    {l.active ? 'Turn off' : 'Turn on'}
-                  </button>
-                </form>
-              </li>
-            ))}
-          </ul>
-        )}
-        <form action={createBookingLink} className="flex flex-col gap-3">
-          <div className="flex flex-wrap items-end gap-3">
-            <label className="flex min-w-48 flex-1 flex-col gap-1">
-              Title
-              <Input name="title" required minLength={3} maxLength={80} placeholder="e.g. Parent consultation" />
-            </label>
-            <label className="flex flex-col gap-1">
-              Length
-              <Select name="minutes" defaultValue="30">
-                {[15, 30, 45, 60].map((m) => (
-                  <option key={m} value={m}>
-                    {m} minutes
-                  </option>
-                ))}
-              </Select>
-            </label>
-          </div>
-          <label className="flex flex-col gap-1">
-            Description (optional)
-            <Input name="description" maxLength={500} placeholder="What the family gets from it" />
-          </label>
-          <fieldset className="flex flex-col gap-1">
-            <legend className="mb-1">Teachers (none ticked = any teacher)</legend>
-            <div className="flex flex-wrap gap-x-4 gap-y-1">
-              {realTeachers.map((t) => (
-                <label key={t.id} className="flex items-center gap-1.5">
-                  <input type="checkbox" name="teacherIds" value={t.id} />
-                  {t.name}
-                </label>
-              ))}
-            </div>
-          </fieldset>
-          <div>
-            <SubmitButton>Create link</SubmitButton>
-          </div>
-        </form>
-      </Fold>
-
-      <Fold title="Demo teachers" description={<>Only for demo classes: no login, and not listed with your teachers or batches.</>}>
-        {teachers.length > 0 && (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Name</TableHead>
-                <TableHead>Email</TableHead>
-                <TableHead>WhatsApp</TableHead>
-                <TableHead className="text-right">Demos</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {teachers.map((t) => (
-                <TableRow key={t.id}>
-                  <TableCell className="font-medium text-ink">{t.name}</TableCell>
-                  <TableCell>{t.email ?? '—'}</TableCell>
-                  <TableCell>{t.phone ?? '—'}</TableCell>
-                  <TableCell className="text-right tabular-nums">{t._count.demos}</TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        )}
-        <DemoTeacherForm />
-      </Fold>
-
     </div>
-  );
-}
-
-type Demo = Awaited<ReturnType<typeof prisma.demoClass.findMany<{ include: typeof DEMO_INCLUDE }>>>[number];
-
-function DemoTable({ demos, past = false }: { demos: Demo[]; past?: boolean }) {
-  return (
-    <Table>
-      <TableHeader>
-        <TableRow>
-          <TableHead>When (IST)</TableHead>
-          <TableHead>Student</TableHead>
-          <TableHead>Teacher</TableHead>
-          <TableHead>Topic</TableHead>
-          <TableHead>Messages</TableHead>
-          <TableHead></TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        {demos.map((d) => {
-          const people = demoPeople(d);
-          return (
-            <TableRow key={d.id}>
-              <TableCell className="whitespace-nowrap font-medium text-ink">
-                {formatIstDayLabel(d.scheduledAt)}, {formatIstTime(d.scheduledAt)}
-              </TableCell>
-              <TableCell
-                className="font-medium text-ink"
-                title={[people.student.emails[0], people.student.phone, people.student.parentPhone && `parent ${people.student.parentPhone}`].filter(Boolean).join(' · ')}
-              >
-                {people.student.name} {!d.studentId && <span className="text-xs font-normal text-ink-subtle">(new)</span>}
-              </TableCell>
-              <TableCell>{people.teacher.name}</TableCell>
-              <TableCell>{d.topic ?? '—'}</TableCell>
-              <TableCell className="whitespace-nowrap text-xs">
-                {d.status === 'CANCELLED' ? (
-                  <Badge variant="danger">Cancelled</Badge>
-                ) : (
-                  <span>
-                    WhatsApp booked: {d.waConfirmedAt ? '✓' : 'sending…'} · Reminder: {d.reminderSentAt || d.waRemindedAt ? '✓ sent' : past ? '—' : 'at 30 min'}
-                  </span>
-                )}
-              </TableCell>
-              <TableCell>
-                {!past && d.status === 'SCHEDULED' && (
-                  <div className="flex flex-wrap items-center justify-end gap-2">
-                    <a href={d.meetLink} target="_blank" rel="noreferrer" className={buttonVariants({ variant: 'secondary', size: 'sm' })}>
-                      <VideoIcon className="h-4 w-4" />
-                      Meet
-                    </a>
-                    <ConfirmAction action={cancelDemo} fields={{ demoId: d.id }} label="Cancel" question="Cancel this demo? No reminder goes out." confirmLabel="Yes, cancel" />
-                  </div>
-                )}
-              </TableCell>
-            </TableRow>
-          );
-        })}
-      </TableBody>
-    </Table>
   );
 }

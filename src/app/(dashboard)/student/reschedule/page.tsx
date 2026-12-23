@@ -1,47 +1,163 @@
-import { auth } from '@/lib/auth';
-import { prisma } from '@/lib/prisma';
+import { revalidatePath } from 'next/cache';
+import { redirect } from 'next/navigation';
+import { auth } from '@/modules/identity/auth';
+import { requireRole } from '@/modules/identity/guards';
+import { prisma } from '@/modules/platform/prisma';
+import { recordAudit } from '@/modules/platform/audit';
+import { formatIstDay, formatIstTime, fromIstDateTime } from '@/shared/ist';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardContent } from '@/components/ui/card';
-import { RescheduleApprovals, RescheduleNotice, RescheduleRequestCard } from '@/components/reschedule';
-import { CancelClassCard } from '@/components/cancel-class-card';
-import { ExtraClassCard } from '@/components/extra-class';
-import { scheduleRules } from '@/lib/reschedule-rules';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 
-// Student → Reschedule: everything about changing class times in one place. Move a class (admin
-// approves), cancel one, ask for an extra class, and see the teacher's requests to move one.
-export default async function StudentReschedulePage({ searchParams }: { searchParams: { reschedule?: string } }) {
+const inputClass =
+  'h-9 rounded-md border border-line-strong bg-surface px-3 text-sm text-ink focus:border-primary-600 focus:outline-none';
+
+export default async function StudentReschedulePage() {
   const session = await auth();
-  const studentId = session!.user.id;
-  const now = new Date();
-  const { daysAhead } = await scheduleRules();
-  const classes = await prisma.class.findMany({
-    where: {
-      batch: { archivedAt: null, students: { some: { studentId } } },
-      status: 'SCHEDULED',
-      scheduledAt: { gt: now, lte: new Date(now.getTime() + daysAhead * 864e5) },
-    },
-    select: { id: true, scheduledAt: true, batch: { select: { name: true } } },
-    orderBy: { scheduledAt: 'asc' },
+  if (!session?.user?.id) redirect('/login');
+
+  const memberships = await prisma.batchStudent.findMany({
+    where: { studentId: session.user.id },
+    select: { batchId: true },
   });
-  const inBatch = await prisma.batchStudent.count({ where: { studentId, batch: { archivedAt: null } } });
+  const batchIds = memberships.map((m) => m.batchId);
+
+  const [upcomingClasses, requests] = await Promise.all([
+    batchIds.length > 0
+      ? prisma.class.findMany({
+          where: {
+            batchId: { in: batchIds },
+            status: 'SCHEDULED',
+            scheduledAt: { gte: new Date() },
+          },
+          include: { batch: { select: { name: true } }, teacher: { select: { name: true } } },
+          orderBy: { scheduledAt: 'asc' },
+          take: 30,
+        })
+      : Promise.resolve([]),
+    prisma.rescheduleRequest.findMany({
+      where: { requestedById: session.user.id },
+      include: {
+        class: { select: { scheduledAt: true, batch: { select: { name: true } } } },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 30,
+    }),
+  ]);
+
+  async function requestReschedule(formData: FormData) {
+    'use server';
+    const actor = await requireRole('STUDENT');
+    const classId = String(formData.get('classId') ?? '');
+    const date = String(formData.get('date') ?? '');
+    const time = String(formData.get('time') ?? '');
+    const reason = String(formData.get('reason') ?? '').trim() || null;
+    if (!classId || !date || !time) return;
+
+    const cls = await prisma.class.findFirst({
+      where: {
+        id: classId,
+        batch: { students: { some: { studentId: actor.id } } },
+      },
+      select: { id: true },
+    });
+    if (!cls) return;
+
+    const newAt = fromIstDateTime(date, time);
+    await prisma.$transaction(async (tx) => {
+      await tx.rescheduleRequest.create({
+        data: { classId, requestedById: actor.id, newAt, reason },
+      });
+      await recordAudit(tx, actor.id, 'reschedule.requested', `Student requested reschedule for class ${classId}`);
+    });
+    revalidatePath('/student/reschedule');
+  }
 
   return (
-    <div className="flex flex-col gap-6">
-      <PageHeader title="Reschedule" description="Move, cancel or add a class. Times are in IST." />
-      <RescheduleNotice message={searchParams.reschedule} />
-      {inBatch === 0 ? (
-        <Card>
-          <CardContent className="py-5 text-sm text-ink-muted">You’re not in a batch yet. Your admin will add you soon.</CardContent>
-        </Card>
-      ) : (
-        <>
-          {/* The teacher's requests to move a class: renders nothing when there are none. */}
-          <RescheduleApprovals where={{ studentId, requestedByRole: 'TEACHER' }} viewer={{ role: 'STUDENT', id: studentId }} title="Your teacher asks to move a class" />
-          <RescheduleRequestCard userId={studentId} classes={classes.map((c) => ({ id: c.id, scheduledAt: c.scheduledAt, batchName: c.batch.name }))} />
-          <CancelClassCard studentId={studentId} />
-          <ExtraClassCard studentId={studentId} />
-        </>
-      )}
+    <div className="space-y-6">
+      <PageHeader
+        title="Reschedule a class"
+        description="Request to move an upcoming class to a different date and time."
+      />
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Request move</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {upcomingClasses.length === 0 ? (
+            <p className="text-sm text-ink-muted">No upcoming scheduled classes available to move.</p>
+          ) : (
+            <form action={requestReschedule} className="grid gap-3 sm:grid-cols-4">
+              <select name="classId" required className={`sm:col-span-2 ${inputClass}`}>
+                <option value="">Select class…</option>
+                {upcomingClasses.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.batch.name} ({c.teacher.name}) — {formatIstDay(c.scheduledAt)} {formatIstTime(c.scheduledAt)}
+                  </option>
+                ))}
+              </select>
+              <input name="date" type="date" required className={inputClass} />
+              <input name="time" type="time" required className={inputClass} />
+              <input
+                name="reason"
+                placeholder="Reason (optional)"
+                className={`sm:col-span-3 ${inputClass}`}
+              />
+              <Button type="submit">Submit request</Button>
+            </form>
+          )}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>My requests ({requests.length})</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Batch</TableHead>
+                <TableHead>Original time</TableHead>
+                <TableHead>Requested time</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Reason</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {requests.map((r) => (
+                <TableRow key={r.id}>
+                  <TableCell className="font-medium text-ink">{r.class.batch.name}</TableCell>
+                  <TableCell>{formatIstDay(r.class.scheduledAt)} · {formatIstTime(r.class.scheduledAt)}</TableCell>
+                  <TableCell>{formatIstDay(r.newAt)} · {formatIstTime(r.newAt)}</TableCell>
+                  <TableCell>
+                    <Badge
+                      variant={
+                        r.status === 'APPROVED'
+                          ? 'success'
+                          : r.status === 'DECLINED'
+                            ? 'danger'
+                            : 'warning'
+                      }
+                    >
+                      {r.status}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="text-xs text-ink-muted">{r.reason ?? '—'}</TableCell>
+                </TableRow>
+              ))}
+              {requests.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={5} className="text-ink-muted">No reschedule requests yet.</TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
     </div>
   );
 }

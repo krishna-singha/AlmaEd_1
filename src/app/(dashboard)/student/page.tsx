@@ -1,280 +1,387 @@
 import Link from 'next/link';
-import { auth } from '@/lib/auth';
-import { greeting } from '@/lib/greeting';
-import { MyCalendarCard } from '@/components/my-calendar-card';
-import { ClassRow } from '@/components/class-row';
-import { NextClassCard } from '@/components/next-class-card';
-import { timeZonesOf } from '@/lib/time-zone';
-import { prisma } from '@/lib/prisma';
-import { badges } from '@/lib/badges';
-import { classEnded } from '@/lib/class-status';
-import { formatIstDayLabel, formatIstTime } from '@/lib/ist';
-import { rateClass } from './actions';
-import { PushButton } from '@/components/push-button';
-import { vapidKeys } from '@/lib/push';
+import { redirect } from 'next/navigation';
+import { auth } from '@/modules/identity/auth';
+import { prisma } from '@/modules/platform/prisma';
+import { isPresentStatus } from '@/modules/learning/attendance';
+import { isJoinWindowOpen } from '@/modules/meetings/join-window';
+import { JoinMeetButton } from '@/components/join-meet-button';
+import { formatIstDay, formatIstTime } from '@/shared/ist';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardContent } from '@/components/ui/card';
-import { PageTabs, pickTab } from '@/components/ui/fold';
-import { EmptyState } from '@/components/ui/empty-state';
-import { BookOpenIcon, ChevronRightIcon } from '@/components/ui/icons';
-import { ClassNotesCard } from '@/components/class-notes-card';
-import { LeaderboardCard } from '@/components/leaderboard-card';
-import { ProgressReportsCard } from '@/components/progress-reports-card';
-import { StudentDetailsNudge } from '@/components/student-details-card';
-import { OnboardingCard } from '@/components/onboarding-card';
-import { AgreementCard } from '@/components/agreement-card';
-import { siblingIds } from '@/lib/family';
-import { navItems } from '@/lib/nav';
-import { count, Workspace, type Task } from '@/components/workspace';
-import { AreaStat } from '@/components/area-card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { buttonVariants } from '@/components/ui/button';
+import { Badge, ClassStatusBadge } from '@/components/ui/badge';
 
-// The home page shows one part at a time: classes first.
-const TABS = [
-  { id: 'classes', label: 'My classes' },
-  { id: 'notes', label: 'Notes and reports' },
-  { id: 'badges', label: 'Badges and points' },
-  { id: 'calendar', label: 'Google Calendar' },
-] as const;
+export const dynamic = 'force-dynamic';
 
-export default async function StudentHomePage({ searchParams }: { searchParams: { calendar?: string; tab?: string } }) {
+export default async function StudentDashboardPage() {
   const session = await auth();
-  const studentId = session!.user.id;
-  const tz = (await timeZonesOf([studentId])).get(studentId);
+  if (!session?.user) redirect('/login');
+
+  const now = new Date();
+  const todayIst = formatIstDay(now);
 
   const memberships = await prisma.batchStudent.findMany({
-    where: { studentId, batch: { archivedAt: null } },
-    include: {
+    where: { studentId: session.user.id, batch: { archivedAt: null } },
+    select: {
+      batchId: true,
       batch: {
-        include: {
-          teacher: true,
+        select: {
+          id: true,
+          name: true,
+          durationMinutes: true,
+          teacher: { select: { name: true } },
           classes: {
-            where: { status: 'SCHEDULED', scheduledAt: { gte: new Date() } },
+            where: { status: 'SCHEDULED', scheduledAt: { gte: now } },
             orderBy: { scheduledAt: 'asc' },
-            take: 3,
-            include: { location: true },
+            take: 1,
+            select: { scheduledAt: true, topic: true, kind: true },
           },
         },
       },
     },
+    orderBy: { batch: { name: 'asc' } },
   });
+  const batchIds = memberships.map((m) => m.batchId);
 
-  // The latest class of the last 2 days that has ended and they haven't rated, to ask about.
-  const now = new Date();
-  const toRate = (
-    await prisma.class.findMany({
-      where: {
-        batchId: { in: memberships.map((m) => m.batch.id) },
-        scheduledAt: { gte: new Date(now.getTime() - 2 * 864e5), lte: now },
-        status: { in: ['SCHEDULED', 'COMPLETED'] },
-        feedback: { none: { studentId } },
-      },
-      include: { batch: { select: { name: true } } },
-      orderBy: { scheduledAt: 'desc' },
-    })
-  ).find((cls) => classEnded(cls, now));
+  const [classes, attendanceRows, unratedClasses, pendingQuizzes] =
+    await Promise.all([
+      prisma.class.findMany({
+        where: {
+          status: 'SCHEDULED',
+          scheduledAt: { gte: now },
+          batch: { archivedAt: null, students: { some: { studentId: session.user.id } } },
+        },
+        include: { batch: { select: { id: true, name: true } }, teacher: { select: { name: true } } },
+        orderBy: { scheduledAt: 'asc' },
+        take: 15,
+      }),
+      prisma.attendance.findMany({
+        where: { studentId: session.user.id },
+        select: { status: true },
+      }),
+      batchIds.length > 0
+        ? prisma.class.findMany({
+            where: {
+              batchId: { in: batchIds },
+              status: 'COMPLETED',
+              scheduledAt: { gte: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000) },
+              attendance: {
+                some: {
+                  studentId: session.user.id,
+                  status: { in: ['PRESENT', 'LATE'] },
+                },
+              },
+              feedback: { none: { studentId: session.user.id } },
+            },
+            include: { batch: { select: { name: true } } },
+            orderBy: { scheduledAt: 'desc' },
+            take: 3,
+          })
+        : Promise.resolve([]),
+      batchIds.length > 0
+        ? prisma.quiz.findMany({
+            where: {
+              batchId: { in: batchIds },
+              attempts: { none: { studentId: session.user.id } },
+            },
+            include: { batch: { select: { name: true } } },
+            orderBy: { createdAt: 'desc' },
+            take: 4,
+          })
+        : Promise.resolve([]),
+    ]);
 
-  // The numbers on top (like admin's area overviews), each linked to where it's dealt with.
-  const batchIds = memberships.map((m) => m.batch.id);
-  const [next7, marks, quizzesToTake] = await Promise.all([
-    prisma.class.count({ where: { batchId: { in: batchIds }, status: 'SCHEDULED', scheduledAt: { gte: now, lt: new Date(now.getTime() + 7 * 864e5) } } }),
-    prisma.attendance.findMany({ where: { studentId, class: { scheduledAt: { gte: new Date(now.getTime() - 30 * 864e5) } } }, select: { present: true } }),
-    prisma.quiz.count({ where: { batchId: { in: batchIds }, attempts: { none: { studentId } } } }),
-  ]);
+  const todaysClasses = classes.filter((c) => formatIstDay(c.scheduledAt) === todayIst);
+  const presentCount = attendanceRows.filter((a) => isPresentStatus(a.status)).length;
+  const nextClass = classes[0] ?? null;
 
-  // Badges from what they've done. The AI class tables are additive SQL, so a missing one counts as nothing.
-  const [classesRated, puzzlesSolved, rooms, doubtsAsked, attendance] = await Promise.all([
-    prisma.classFeedback.count({ where: { studentId } }),
-    prisma.aiClassAttempt.count({ where: { studentId, solved: true } }).catch(() => 0),
-    prisma.aiClassAttempt
-      .findMany({ where: { studentId, lessonId: 'big-day', questionId: { endsWith: '-done' } }, distinct: ['questionId'], select: { questionId: true } })
-      .catch(() => []),
-    prisma.aiLessonUse.count({ where: { visitor: `student:${studentId}` } }),
-    prisma.attendance.findMany({ where: { studentId }, select: { present: true, class: { select: { batchId: true } } } }),
-  ]);
-  const classesAttended = attendance.filter((a) => a.present).length;
-  const myBadges = badges({ classesRated, puzzlesSolved, bigDayRooms: rooms.length, doubtsAsked, classesAttended });
-  const attendanceIn = (batchId: string) => {
-    const marked = attendance.filter((a) => a.class.batchId === batchId);
-    return marked.length ? `Attended ${marked.filter((a) => a.present).length} of ${marked.length} classes` : null;
-  };
-
-  // Brothers and sisters at AlmaEd, linked by admin: their classes and fees are on the Family page.
-  const siblings = await prisma.user.findMany({ where: { id: { in: await siblingIds(studentId) }, isActive: true }, select: { name: true }, orderBy: { name: 'asc' } });
-
-  // What's waiting for the student: fees to pay. (A teacher's request to move a class goes to admin.)
-  const feesDue = await prisma.payment.count({ where: { studentId, status: 'PENDING' } });
-  const tasks = [
-    feesDue &&{ href: '/student/payments', label: count(feesDue, 'fee') + ' to pay', hint: 'Pay by UPI on the Fees page' },
-  ].filter((t): t is Task => !!t);
-
-  // The soonest class across all batches, shown on top so joining is one tap.
-  const next = memberships
-    .flatMap(({ batch }) => batch.classes.slice(0, 1).map((cls) => ({ cls, batch })))
-    .sort((a, b) => a.cls.scheduledAt.getTime() - b.cls.scheduledAt.getTime())[0];
-
-  // Coming back from connecting Google Calendar lands on its tab.
-  const tab = pickTab(TABS, searchParams.tab, searchParams.calendar ? 'calendar' : 'classes');
   return (
-    <div>
-      <PageHeader title={greeting(session?.user.name)} description="Your batches and upcoming classes. Times are in IST." />
-      <div className="mb-4">
-        <PushButton publicKey={(await vapidKeys()).publicKey} />
-      </div>
-      <Workspace tiles={navItems('STUDENT', ['/student/reschedule', '/student/ai-class', '/student/quizzes', '/student/courses', '/student/payments', '/student/profile'])} tasks={tasks} />
-      {memberships.length > 0 && (
-        <div className="my-6 grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <AreaStat label="Classes, next 7 days" value={next7} href="/student#classes" />
-          <AreaStat label="Attended, last 30 days" value={marks.length ? `${marks.filter((m) => m.present).length}/${marks.length}` : '—'} href="/student/history" />
-          <AreaStat label="Quizzes to take" value={quizzesToTake} href="/student/quizzes" />
-          <AreaStat label="Fees due" value={feesDue} href="/student/payments" />
-        </div>
-      )}
-      <StudentDetailsNudge studentId={studentId} />
-      <OnboardingCard userId={studentId} role="STUDENT" />
-      <AgreementCard userId={studentId} />
-      {siblings.length > 0 && (
-        <Link href="/student/family" className="mb-4 flex items-center justify-between gap-3 rounded-md border border-line bg-surface px-4 py-3 text-sm transition-colors hover:border-primary-500">
-          <span className="text-ink">
-            {siblings.map((s) => s.name.split(' ')[0]).join(', ')}’s classes and fees
-          </span>
-          <span className="flex flex-none items-center gap-1 font-medium text-primary-600">
-            Family
-            <ChevronRightIcon className="h-4 w-4" />
-          </span>
-        </Link>
-      )}
-      {toRate && (
-        <Card className="mb-4">
-          <CardContent>
-            {/* One tap on a star saves it; the comment box is optional. */}
-            <form action={rateClass} className="flex flex-col gap-2">
-              <input type="hidden" name="classId" value={toRate.id} />
-              <p className="text-sm font-semibold text-ink">How was your class?</p>
-              <p className="text-xs text-ink-subtle">
-                {toRate.batch.name} · {formatIstDayLabel(toRate.scheduledAt)}, {formatIstTime(toRate.scheduledAt)}
-                {toRate.topic && ` · ${toRate.topic}`}
-              </p>
-              <input
-                name="comment"
-                maxLength={500}
-                placeholder="Anything to tell us? (optional)"
-                aria-label="Comment"
-                className="h-9 rounded border border-line px-2 text-sm text-ink focus:border-primary-500 focus:outline-none placeholder:text-ink-subtle"
-              />
-              {/* Reversed in the markup so hovering a star lights it and the ones before it (peer-hover). */}
-              <div className="flex flex-row-reverse justify-end gap-1">
-                {[5, 4, 3, 2, 1].map((n) => (
-                  <button
-                    key={n}
-                    type="submit"
-                    name="stars"
-                    value={n}
-                    aria-label={`${n} star${n > 1 ? 's' : ''}`}
-                    className="peer text-3xl leading-none text-line-strong transition-colors hover:text-warning peer-hover:text-warning"
-                  >
-                    ★
-                  </button>
-                ))}
-              </div>
-            </form>
-          </CardContent>
-        </Card>
-      )}
-      <div className="mb-4">
-        <PageTabs tabs={TABS} current={tab} href={(id) => `/student?tab=${id}`} />
-      </div>
-      {tab === 'classes' && (
-        <>
-          {memberships.length === 0 ? (
-            <Card>
-              <div className="p-5">
-                <EmptyState
-                  icon={<BookOpenIcon className="h-8 w-8" />}
-                  title="No batch assigned yet"
-                  description="Your admin will add you to a batch soon."
-                />
-              </div>
-            </Card>
-          ) : (
-            <div id="classes" className="flex scroll-mt-20 flex-col gap-4">
-              {next && (
-                <NextClassCard
-                  scheduledAt={next.cls.scheduledAt}
-                  meetLink={next.cls.meetLink ?? next.batch.meetLink}
-                  detail={`${next.batch.name} with ${next.batch.teacher.name}${next.cls.topic ? ` · ${next.cls.topic}` : ''}`}
-                  tz={tz}
-                />
-              )}
-              {memberships.map(({ batch }) => (
-                <Card key={batch.id}>
-                  <CardContent className="flex flex-col gap-3">
-                    <Link href={`/student/batches/${batch.id}`} className="group flex items-center justify-between gap-3">
-                      <span>
-                        <span className="block text-base font-semibold tracking-tight text-ink transition-colors group-hover:text-primary-600">
-                          {batch.name}
-                        </span>
-                        <span className="text-sm text-ink-subtle">
-                          with {batch.teacher.name}
-                          {attendanceIn(batch.id) && ` · ${attendanceIn(batch.id)}`}
-                        </span>
-                      </span>
-                      <span className="flex flex-none items-center gap-1 text-sm font-medium text-primary-600">
-                        Assignments & doubts
-                        <ChevronRightIcon className="h-4 w-4" />
-                      </span>
-                    </Link>
-                    {batch.classes.length === 0 ? (
-                      <p className="rounded-md border border-dashed border-line bg-canvas px-3 py-3 text-center text-sm text-ink-subtle">No upcoming classes scheduled.</p>
-                    ) : (
-                      <ul className="-mb-2 flex flex-col divide-y divide-line border-t border-line">
-                        {batch.classes.map((cls) => (
-                          <ClassRow key={cls.id} cls={cls} batchMeetLink={batch.meetLink} place={cls.location?.address} tz={tz} />
-                        ))}
-                      </ul>
-                    )}
-                  </CardContent>
-                </Card>
-              ))}
-            </div>
-          )}
-        </>
-      )}
-      {tab === 'notes' && (
-        <>
-          <p className="text-sm text-ink-subtle">What your teachers wrote after each class, and your progress reports.</p>
-          {memberships.length > 0 && <ClassNotesCard batchIds={memberships.map((m) => m.batch.id)} />}
-          <ProgressReportsCard studentId={studentId} />
-        </>
-      )}
-      {tab === 'badges' && (
-        <>
-          {memberships.length > 0 && <LeaderboardCard studentId={studentId} batchIds={memberships.map((m) => m.batch.id)} />}
-          <Card className="mt-4">
-            <CardContent className="flex flex-col gap-3">
-              <p className="text-sm font-semibold text-ink">
-                My badges <span className="font-normal text-ink-subtle">({myBadges.filter((b) => b.earned).length} of {myBadges.length})</span>
-              </p>
-              <ul className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                {myBadges.map((b) => (
-                  <li
-                    key={b.id}
-                    title={b.hint}
-                    className={`flex flex-col items-center gap-1 rounded-md border border-line p-3 text-center ${b.earned ? 'bg-canvas' : 'opacity-40 grayscale'}`}
-                  >
-                    <span className="text-2xl" aria-hidden>{b.emoji}</span>
-                    <span className="text-xs font-medium text-ink">{b.name}</span>
-                    <span className="text-[11px] text-ink-subtle">{b.earned ? 'Earned' : b.hint}</span>
-                  </li>
-                ))}
-              </ul>
+    <div className="space-y-6">
+      <PageHeader
+        title={`Welcome, ${session.user.name}`}
+        description="Join upcoming classes, attempt quizzes, submit homework, and track attendance."
+        action={
+          <div className="flex flex-wrap gap-2">
+            <Link href="/student/calendar" className={buttonVariants({ variant: 'secondary', size: 'sm' })}>
+              Calendar
+            </Link>
+            <Link href="/student/reschedule" className={buttonVariants({ variant: 'secondary', size: 'sm' })}>
+              Reschedule
+            </Link>
+            <Link href="/student/quizzes" className={buttonVariants({ variant: 'primary', size: 'sm' })}>
+              Quizzes
+            </Link>
+          </div>
+        }
+      />
+
+      {/* KPI Cards */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        <Link href="/student/calendar" className="block transition-transform hover:-translate-y-0.5">
+          <Card className="h-full hover:border-primary-600/40">
+            <CardContent className="pt-5">
+              <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Today&apos;s Classes</div>
+              <div className="mt-1.5 text-2xl font-bold text-ink">{todaysClasses.length}</div>
+              <div className="mt-1 text-xs text-ink-muted">{classes.length} upcoming scheduled</div>
             </CardContent>
           </Card>
-        </>
-      )}
-      {tab === 'calendar' && (
-        <div>
-          <MyCalendarCard userId={studentId} result={searchParams.calendar} />
+        </Link>
+
+        <Link href="/student/history" className="block transition-transform hover:-translate-y-0.5">
+          <Card className="h-full hover:border-primary-600/40">
+            <CardContent className="pt-5">
+              <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Attendance</div>
+              <div className="mt-1.5 text-2xl font-bold text-emerald-600">
+                {presentCount}/{attendanceRows.length}
+              </div>
+              <div className="mt-1 text-xs text-ink-muted">Classes attended</div>
+            </CardContent>
+          </Card>
+        </Link>
+
+        <Link href="/student/quizzes" className="block transition-transform hover:-translate-y-0.5">
+          <Card className="h-full hover:border-primary-600/40">
+            <CardContent className="pt-5">
+              <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Quizzes</div>
+              <div className="mt-1.5 text-2xl font-bold text-primary-600">{pendingQuizzes.length}</div>
+              <div className="mt-1 text-xs text-ink-muted">Pending quizzes to attempt</div>
+            </CardContent>
+          </Card>
+        </Link>
+      </div>
+
+      {/* Next Class Spotlight */}
+      {nextClass && (
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-primary-600/25 bg-primary-600/[0.05] px-5 py-4">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="info">Next Up</Badge>
+              {nextClass.kind === 'TEST' && <Badge variant="info">Test</Badge>}
+              <span className="text-xs font-medium text-ink-muted">
+                {formatIstDay(nextClass.scheduledAt) === todayIst
+                  ? 'Today'
+                  : formatIstDay(nextClass.scheduledAt)}{' '}
+                · {formatIstTime(nextClass.scheduledAt)} IST ({nextClass.durationMinutes} min)
+              </span>
+            </div>
+            <div className="flex flex-wrap items-baseline gap-2">
+              <Link
+                href={`/student/batches/${nextClass.batch.id}`}
+                className="text-base font-semibold text-ink hover:text-primary-600"
+              >
+                {nextClass.batch.name}
+              </Link>
+              <span className="text-xs text-ink-muted">with {nextClass.teacher.name}</span>
+              {nextClass.topic && (
+                <span className="text-sm text-ink-muted">— {nextClass.topic}</span>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              href={`/student/batches/${nextClass.batch.id}`}
+              className={buttonVariants({ size: 'sm', variant: 'outline' })}
+            >
+              Open Batch
+            </Link>
+            <JoinMeetButton
+              classId={nextClass.id}
+              scheduledAtIso={nextClass.scheduledAt.toISOString()}
+              durationMinutes={nextClass.durationMinutes}
+              hasJoinUrl={Boolean(nextClass.joinUrl)}
+              initialOpen={
+                Boolean(nextClass.joinUrl) &&
+                isJoinWindowOpen(nextClass.scheduledAt, nextClass.durationMinutes, now)
+              }
+            />
+          </div>
         </div>
+      )}
+
+      {/* Upcoming Schedule */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between">
+          <CardTitle>Upcoming Schedule (IST) · {todaysClasses.length} today</CardTitle>
+          <Link href="/student/calendar" className="text-xs font-medium text-primary-600 hover:underline">
+            Full calendar →
+          </Link>
+        </CardHeader>
+        <CardContent className="p-0">
+          {classes.length === 0 ? (
+            <p className="py-8 text-center text-sm text-ink-subtle">No upcoming classes scheduled.</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Date &amp; Time</TableHead>
+                  <TableHead>Batch</TableHead>
+                  <TableHead>Topic</TableHead>
+                  <TableHead>Teacher</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Join</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {classes.map((c) => {
+                  const isToday = formatIstDay(c.scheduledAt) === todayIst;
+                  return (
+                    <TableRow key={c.id}>
+                      <TableCell className="font-medium text-ink">
+                        {isToday ? 'Today' : formatIstDay(c.scheduledAt)} · {formatIstTime(c.scheduledAt)}
+                        <span className="ml-1.5 text-xs font-normal text-ink-subtle">
+                          ({c.durationMinutes}m)
+                        </span>
+                      </TableCell>
+                      <TableCell>
+                        <Link
+                          href={`/student/batches/${c.batch.id}`}
+                          className="font-medium text-primary-600 hover:underline"
+                        >
+                          {c.batch.name}
+                        </Link>
+                      </TableCell>
+                      <TableCell className="max-w-[200px] truncate text-ink-muted" title={c.topic ?? undefined}>
+                        {c.kind === 'TEST' && (
+                          <Badge variant="info" className="mr-1.5">
+                            Test
+                          </Badge>
+                        )}
+                        {c.topic ?? '—'}
+                      </TableCell>
+                      <TableCell>{c.teacher.name}</TableCell>
+                      <TableCell>
+                        <ClassStatusBadge status={c.status} scheduledAt={c.scheduledAt} />
+                      </TableCell>
+                      <TableCell>
+                        <JoinMeetButton
+                          classId={c.id}
+                          scheduledAtIso={c.scheduledAt.toISOString()}
+                          durationMinutes={c.durationMinutes}
+                          hasJoinUrl={Boolean(c.joinUrl)}
+                          initialOpen={
+                            Boolean(c.joinUrl) &&
+                            isJoinWindowOpen(c.scheduledAt, c.durationMinutes, now)
+                          }
+                        />
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Pending Quizzes + Rate Recent Classes */}
+      {(unratedClasses.length > 0 || pendingQuizzes.length > 0) && (
+        <div className="grid gap-6 lg:grid-cols-2">
+          {pendingQuizzes.length > 0 && (
+            <Card>
+              <CardHeader className="flex flex-row items-center justify-between">
+                <CardTitle>Quizzes to attempt ({pendingQuizzes.length})</CardTitle>
+                <Link href="/student/quizzes" className="text-xs font-medium text-primary-600 hover:underline">
+                  All quizzes →
+                </Link>
+              </CardHeader>
+              <CardContent className="space-y-2 text-sm">
+                {pendingQuizzes.map((q) => (
+                  <Link
+                    key={q.id}
+                    href={`/student/quizzes/${q.id}`}
+                    className="flex items-center justify-between rounded-lg border border-line px-3.5 py-2.5 transition hover:border-primary-600/40 hover:bg-surface-muted/50"
+                  >
+                    <div>
+                      <div className="font-medium text-ink">{q.title}</div>
+                      <div className="text-xs text-ink-subtle">{q.batch.name}</div>
+                    </div>
+                    <Badge variant="info">Start →</Badge>
+                  </Link>
+                ))}
+              </CardContent>
+            </Card>
+          )}
+
+          {unratedClasses.length > 0 && (
+            <Card>
+              <CardHeader className="flex flex-row items-center justify-between">
+                <CardTitle>Rate recent classes ({unratedClasses.length})</CardTitle>
+                <Link href="/student/history" className="text-xs font-medium text-primary-600 hover:underline">
+                  Go to history →
+                </Link>
+              </CardHeader>
+              <CardContent className="space-y-2 text-sm">
+                {unratedClasses.map((c) => (
+                  <Link
+                    key={c.id}
+                    href="/student/history"
+                    className="flex items-center justify-between rounded-lg border border-line px-3.5 py-2.5 transition hover:border-primary-600/40 hover:bg-surface-muted/50"
+                  >
+                    <div>
+                      <div className="font-medium text-ink">{c.batch.name}</div>
+                      <div className="text-xs text-ink-subtle">
+                        {formatIstDay(c.scheduledAt)} · {formatIstTime(c.scheduledAt)}
+                      </div>
+                    </div>
+                    <Badge variant="warning">Rate ★</Badge>
+                  </Link>
+                ))}
+              </CardContent>
+            </Card>
+          )}
+        </div>
+      )}
+
+      {/* Fully Clickable Enrolled Batch Cards */}
+      {memberships.length > 0 && (
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between">
+            <CardTitle>My Enrolled Batches ({memberships.length})</CardTitle>
+            <Link href="/student/courses" className="text-xs font-medium text-primary-600 hover:underline">
+              Browse courses →
+            </Link>
+          </CardHeader>
+          <CardContent>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {memberships.map((m) => {
+                const nextBatchCls = m.batch.classes[0];
+                return (
+                  <Link
+                    key={m.batch.id}
+                    href={`/student/batches/${m.batch.id}`}
+                    className="group flex flex-col justify-between rounded-xl border border-line bg-surface p-4 transition-all hover:-translate-y-0.5 hover:border-primary-600/40 hover:bg-surface-muted/30 hover:shadow-sm"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="font-semibold text-ink group-hover:text-primary-600">
+                          {m.batch.name}
+                        </span>
+                        <Badge variant="neutral">{m.batch.durationMinutes}m</Badge>
+                      </div>
+                      <div className="text-xs text-ink-muted">Teacher: {m.batch.teacher.name}</div>
+                      <p className="text-xs text-ink-subtle">
+                        {nextBatchCls
+                          ? `Next: ${
+                              formatIstDay(nextBatchCls.scheduledAt) === todayIst
+                                ? 'Today'
+                                : formatIstDay(nextBatchCls.scheduledAt)
+                            } · ${formatIstTime(nextBatchCls.scheduledAt)}`
+                          : 'No upcoming class scheduled'}
+                      </p>
+                    </div>
+
+                    <div className="mt-4 flex items-center justify-between border-t border-line pt-2.5 text-xs font-medium text-ink-subtle group-hover:text-primary-600">
+                      <span>Classes, files, quizzes &amp; doubts</span>
+                      <span>→</span>
+                    </div>
+                  </Link>
+                );
+              })}
+            </div>
+          </CardContent>
+        </Card>
       )}
     </div>
   );

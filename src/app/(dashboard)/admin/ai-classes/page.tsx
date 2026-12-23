@@ -1,178 +1,423 @@
-import Link from 'next/link';
-import { notFound } from 'next/navigation';
-import { auth } from '@/lib/auth';
-import { prisma } from '@/lib/prisma';
-import { aiClassesEnabled } from '@/lib/ai-classes/flag';
-import { insights, weekStart } from '@/lib/ai-classes/insights';
-import { CLASSES } from '@/lib/ai-classes/lesson';
-import { MASTERED, SECURE } from '@/lib/ai-classes/mastery';
-import { BANKS } from '@/lib/ai-classes/questions';
+import { revalidatePath } from 'next/cache';
+import { redirect } from 'next/navigation';
+import { AiSeatRequestStatus } from '@prisma/client';
+import { requireRole } from '@/modules/identity/guards';
+import { prisma } from '@/modules/platform/prisma';
+import { formatIstDay } from '@/shared/ist';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Fold } from '@/components/ui/fold';
-import { Badge } from '@/components/ui/badge';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { approveSummary, createCohort, decideSeat, draftSummaries, toggleCohort } from './actions';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 
-// AI general classes, admin: founding cohorts and seat requests, mentor insights per student (or one
-// cohort with ?cohort=<id>), flagged doubts, weekly parent summaries, and content awaiting review.
-const LESSON = 'class5-fractions';
-const pct = (x: number) => `${Math.round(x * 100)}%`;
-const cell = (p: number | undefined) => (p === undefined ? 'bg-surface-muted text-ink-subtle' : p >= MASTERED ? 'bg-success-soft text-success' : p >= SECURE ? 'bg-info-soft text-info' : 'bg-warning-soft text-warning');
+export const dynamic = 'force-dynamic';
 
-export default async function AiClassesAdminPage({ searchParams }: { searchParams: { cohort?: string } }) {
-  const session = await auth();
-  if (session?.user.role !== 'ADMIN' || !aiClassesEnabled()) notFound();
-  const bank = BANKS[LESSON]!;
-  const lesson = CLASSES.find((c) => c.id === LESSON)!.lesson;
+type SearchParams = Promise<{ ok?: string; error?: string }>;
 
-  const [cohorts, seats, members] = await Promise.all([
-    prisma.aiClassCohort.findMany({ orderBy: { createdAt: 'asc' }, include: { _count: { select: { members: true } } } }),
-    prisma.aiClassSeatRequest.findMany({ where: { status: 'pending' }, orderBy: { createdAt: 'asc' } }),
-    prisma.aiClassCohortMember.findMany({ where: searchParams.cohort ? { cohortId: searchParams.cohort } : {}, select: { studentId: true } }),
+export default async function AdminAiClassesPage({ searchParams }: { searchParams: SearchParams }) {
+  await requireRole('ADMIN');
+  const sp = await searchParams;
+
+  const [
+    cohorts,
+    students,
+    seatRequests,
+    sessionCount,
+    turnCount,
+    flaggedTurns,
+    attemptCount,
+    masteryRows,
+  ] = await Promise.all([
+    prisma.aiClassCohort.findMany({
+      include: {
+        members: { orderBy: { addedAt: 'desc' } },
+      },
+      orderBy: { createdAt: 'desc' },
+    }),
+    prisma.user.findMany({
+      where: { role: 'STUDENT', isActive: true, deletedAt: null },
+      select: { id: true, name: true, email: true },
+      orderBy: { name: 'asc' },
+    }),
+    prisma.aiClassSeatRequest.findMany({
+      where: { status: AiSeatRequestStatus.PENDING },
+      orderBy: { createdAt: 'desc' },
+      take: 30,
+    }),
+    prisma.aiClassSession.count(),
+    prisma.aiClassTurn.count(),
+    prisma.aiClassTurn.findMany({
+      where: { flagged: true },
+      orderBy: { createdAt: 'desc' },
+      take: 30,
+    }),
+    prisma.aiClassAttempt.count(),
+    prisma.aiClassMastery.findMany({
+      orderBy: { updatedAt: 'desc' },
+      take: 50,
+    }),
   ]);
-  const ids = [...new Set(members.map((m) => m.studentId))];
-  const since = weekStart();
-  const [users, attempts, sessions, turns, mastery, flagged, summaries] = await Promise.all([
-    prisma.user.findMany({ where: { id: { in: [...ids, ...seats.map((s) => s.studentId)] } }, select: { id: true, name: true, email: true } }),
-    prisma.aiClassAttempt.findMany({ where: { studentId: { in: ids } } }),
-    prisma.aiClassSession.findMany({ where: { studentId: { in: ids } }, select: { studentId: true, startedAt: true, endedAt: true } }),
-    prisma.aiClassTurn.findMany({ where: { studentId: { in: ids } }, select: { studentId: true, flagged: true } }),
-    prisma.aiClassMastery.findMany({ where: { studentId: { in: ids }, lessonId: LESSON } }),
-    prisma.aiClassTurn.findMany({ where: { flagged: true, ...(searchParams.cohort ? { studentId: { in: ids } } : {}) }, orderBy: { createdAt: 'desc' }, take: 30 }),
-    prisma.aiClassSummary.findMany({ where: { weekStart: since, studentId: { in: ids } }, orderBy: { createdAt: 'asc' } }),
-  ]);
-  const name = (id: string) => users.find((u) => u.id === id)?.name ?? 'Unknown student';
-  const masteryOf = (id: string) => Object.fromEntries(mastery.filter((m) => m.studentId === id).map((m) => [m.conceptId, m.p]));
-  const draftBeats = lesson.beats.filter((b) => b.reviewStatus === 'draft').length;
-  const draftQuestions = bank.questions.filter((q) => q.reviewStatus === 'draft');
+
+  const studentMap = new Map(students.map((s) => [s.id, s]));
+
+  async function createCohortAction(formData: FormData) {
+    'use server';
+    await requireRole('ADMIN');
+    const name = String(formData.get('name') ?? '').trim();
+    if (!name) redirect('/admin/ai-classes?error=Cohort+name+is+required.');
+    await prisma.aiClassCohort.create({ data: { name, enabled: true } });
+    revalidatePath('/admin/ai-classes');
+    revalidatePath('/student/ai-class');
+    redirect('/admin/ai-classes?ok=Cohort+created.');
+  }
+
+  async function toggleCohortAction(formData: FormData) {
+    'use server';
+    await requireRole('ADMIN');
+    const cohortId = String(formData.get('cohortId') ?? '').trim();
+    const enabled = formData.get('enabled') === 'true';
+    if (!cohortId) return;
+    await prisma.aiClassCohort.update({ where: { id: cohortId }, data: { enabled } });
+    revalidatePath('/admin/ai-classes');
+    revalidatePath('/student/ai-class');
+    redirect('/admin/ai-classes?ok=Cohort+updated.');
+  }
+
+  async function addCohortMemberAction(formData: FormData) {
+    'use server';
+    await requireRole('ADMIN');
+    const cohortId = String(formData.get('cohortId') ?? '').trim();
+    const studentId = String(formData.get('studentId') ?? '').trim();
+    if (!cohortId || !studentId) return;
+    await prisma.aiClassCohortMember.upsert({
+      where: { cohortId_studentId: { cohortId, studentId } },
+      create: { cohortId, studentId },
+      update: {},
+    });
+    revalidatePath('/admin/ai-classes');
+    revalidatePath('/student/ai-class');
+    redirect('/admin/ai-classes?ok=Student+added+to+cohort.');
+  }
+
+  async function decideSeatRequestAction(formData: FormData) {
+    'use server';
+    await requireRole('ADMIN');
+    const reqId = String(formData.get('reqId') ?? '').trim();
+    const decision = String(formData.get('decision') ?? '');
+    const cohortId = String(formData.get('cohortId') ?? '').trim();
+    if (!reqId) return;
+
+    const req = await prisma.aiClassSeatRequest.findUnique({ where: { id: reqId } });
+    if (!req) return;
+
+    if (decision === 'approve' && cohortId) {
+      await prisma.aiClassCohortMember.upsert({
+        where: { cohortId_studentId: { cohortId, studentId: req.studentId } },
+        create: { cohortId, studentId: req.studentId },
+        update: {},
+      });
+    }
+
+    await prisma.aiClassSeatRequest.update({
+      where: { id: reqId },
+      data: {
+        status: decision === 'approve' ? AiSeatRequestStatus.APPROVED : AiSeatRequestStatus.DECLINED,
+        decidedAt: new Date(),
+      },
+    });
+    revalidatePath('/admin/ai-classes');
+    revalidatePath('/student/ai-class');
+    redirect(`/admin/ai-classes?ok=Seat+request+${decision === 'approve' ? 'approved' : 'declined'}.`);
+  }
+
+  async function reviewFlaggedTurnAction(formData: FormData) {
+    'use server';
+    const admin = await requireRole('ADMIN');
+    const turnId = String(formData.get('turnId') ?? '').trim();
+    const reviewNote = String(formData.get('reviewNote') ?? '').trim() || 'Reviewed';
+    if (!turnId) return;
+
+    await prisma.aiClassTurn.update({
+      where: { id: turnId },
+      data: {
+        reviewedById: admin.id,
+        reviewedAt: new Date(),
+        reviewNote,
+      },
+    });
+    revalidatePath('/admin/ai-classes');
+    redirect('/admin/ai-classes?ok=Flagged+turn+marked+reviewed.');
+  }
 
   return (
     <div className="space-y-6">
-      <PageHeader title="AI general classes" description="Founding cohorts, mentor insights and parent summaries. Nothing here is sent to parents automatically." />
+      <PageHeader
+        title="AI Classes & Cohorts"
+        description="Manage AI Classroom cohort access, seat requests, flagged tutor doubts, and student concept mastery."
+      />
 
+      {sp.ok && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800">
+          {sp.ok}
+        </div>
+      )}
+      {sp.error && (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700">
+          {sp.error}
+        </div>
+      )}
+
+      {/* KPIs */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+        <Card>
+          <CardContent className="py-3">
+            <p className="text-xs text-ink-subtle">AI Sessions</p>
+            <p className="mt-1 text-xl font-semibold text-ink">{sessionCount}</p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="py-3">
+            <p className="text-xs text-ink-subtle">Tutor Doubts</p>
+            <p className="mt-1 text-xl font-semibold text-ink">{turnCount}</p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="py-3">
+            <p className="text-xs text-ink-subtle">Flagged Doubts</p>
+            <p className="mt-1 text-xl font-semibold text-amber-600">{flaggedTurns.length}</p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="py-3">
+            <p className="text-xs text-ink-subtle">Practice Attempts</p>
+            <p className="mt-1 text-xl font-semibold text-ink">{attemptCount}</p>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent className="py-3">
+            <p className="text-xs text-ink-subtle">Pending Seats</p>
+            <p className="mt-1 text-xl font-semibold text-primary-600">{seatRequests.length}</p>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Cohorts */}
       <Card>
         <CardHeader>
-          <CardTitle>Cohorts</CardTitle>
-          <CardDescription>Only students in an enabled cohort can open the classes (after a parent consents).</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <div className="flex flex-wrap gap-2">
-            <Link href="/admin/ai-classes" className={`rounded-md border px-3 py-1.5 text-sm ${!searchParams.cohort ? 'border-ink text-ink' : 'border-line text-ink-muted'}`}>
-              All cohorts
-            </Link>
-            {cohorts.map((c) => (
-              <span key={c.id} className="inline-flex items-center gap-2 rounded-md border border-line px-3 py-1.5 text-sm">
-                <Link href={`/admin/ai-classes?cohort=${c.id}`} className={searchParams.cohort === c.id ? 'font-semibold text-ink' : 'text-ink-muted'}>
-                  {c.name} ({c._count.members})
-                </Link>
-                <form action={toggleCohort}>
-                  <input type="hidden" name="id" value={c.id} />
-                  <button>
-                    <Badge variant={c.enabled ? 'success' : 'neutral'}>{c.enabled ? 'Enabled' : 'Disabled'}</Badge>
-                  </button>
-                </form>
-              </span>
-            ))}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <CardTitle>Cohorts ({cohorts.length})</CardTitle>
+            <form action={createCohortAction} className="flex items-center gap-2">
+              <input
+                name="name"
+                placeholder="New cohort name (e.g. Batch A)"
+                required
+                className="h-8 rounded-md border border-line-strong bg-surface px-2.5 text-xs text-ink"
+              />
+              <Button type="submit" size="sm">
+                Create Cohort
+              </Button>
+            </form>
           </div>
-          <form action={createCohort} className="flex gap-2">
-            <input name="name" required maxLength={80} placeholder="New cohort name" className="rounded-md border border-line px-3 py-1.5 text-sm" />
-            <button className="rounded-md border border-line px-3 py-1.5 text-sm font-medium">Add cohort</button>
-          </form>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Seat requests ({seats.length})</CardTitle>
         </CardHeader>
-        <CardContent>
-          {seats.length === 0 ? (
-            <p className="text-sm text-ink-subtle">No pending requests.</p>
+        <CardContent className="space-y-4">
+          {cohorts.length === 0 ? (
+            <p className="text-xs text-ink-subtle">
+              No cohorts created yet. While no cohort is enabled, all active students have open access to AI Classroom.
+            </p>
           ) : (
-            <ul className="divide-y divide-line">
-              {seats.map((s) => (
-                <li key={s.id} className="flex flex-wrap items-center justify-between gap-3 py-2 text-sm">
-                  <span>
-                    <span className="font-medium text-ink">{name(s.studentId)}</span>
-                    {s.note && <span className="text-ink-muted"> · {s.note}</span>}
-                  </span>
-                  <form action={decideSeat} className="flex gap-2">
-                    <input type="hidden" name="id" value={s.id} />
-                    <select name="cohortId" className="rounded-md border border-line px-2 py-1">
-                      {cohorts.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
-                    <button name="decision" value="approve" disabled={!cohorts.length} className="rounded-md border border-line px-3 py-1 font-medium disabled:opacity-40">
-                      Approve
-                    </button>
-                    <button name="decision" value="decline" className="rounded-md px-3 py-1 text-ink-muted">
-                      Decline
-                    </button>
+            cohorts.map((cohort) => (
+              <div key={cohort.id} className="rounded-xl border border-line p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold text-ink">{cohort.name}</span>
+                    <Badge variant={cohort.enabled ? 'success' : 'neutral'}>
+                      {cohort.enabled ? 'Enabled' : 'Disabled'}
+                    </Badge>
+                    <span className="text-xs text-ink-subtle">{cohort.members.length} member(s)</span>
+                  </div>
+                  <form action={toggleCohortAction}>
+                    <input type="hidden" name="cohortId" value={cohort.id} />
+                    <input type="hidden" name="enabled" value={cohort.enabled ? 'false' : 'true'} />
+                    <Button type="submit" size="sm" variant="outline">
+                      {cohort.enabled ? 'Disable' : 'Enable'}
+                    </Button>
                   </form>
-                </li>
-              ))}
-            </ul>
+                </div>
+
+                <form action={addCohortMemberAction} className="flex flex-wrap items-center gap-2">
+                  <input type="hidden" name="cohortId" value={cohort.id} />
+                  <select
+                    name="studentId"
+                    required
+                    className="h-8 rounded border border-line-strong bg-surface px-2 text-xs text-ink"
+                  >
+                    <option value="">Add student to {cohort.name}…</option>
+                    {students.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.email})
+                      </option>
+                    ))}
+                  </select>
+                  <Button type="submit" size="sm" variant="secondary">
+                    Add Student
+                  </Button>
+                </form>
+
+                {cohort.members.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {cohort.members.map((m) => (
+                      <Badge key={m.id} variant="neutral">
+                        {studentMap.get(m.studentId)?.name ?? m.studentId}
+                      </Badge>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))
           )}
         </CardContent>
       </Card>
 
+      {/* Pending Seat Requests */}
+      {seatRequests.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Pending Seat Requests ({seatRequests.length})</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Student</TableHead>
+                  <TableHead>Note</TableHead>
+                  <TableHead>Requested</TableHead>
+                  <TableHead sortable={false}>Action</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {seatRequests.map((r) => {
+                  const st = studentMap.get(r.studentId);
+                  return (
+                    <TableRow key={r.id}>
+                      <TableCell>{st?.name ?? r.studentId}</TableCell>
+                      <TableCell>{r.note ?? '—'}</TableCell>
+                      <TableCell>{formatIstDay(r.createdAt)}</TableCell>
+                      <TableCell>
+                        <form action={decideSeatRequestAction} className="flex flex-wrap items-center gap-2">
+                          <input type="hidden" name="reqId" value={r.id} />
+                          <select
+                            name="cohortId"
+                            className="h-8 rounded border border-line-strong bg-surface px-2 text-xs text-ink"
+                          >
+                            {cohorts.map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
+                          <Button type="submit" name="decision" value="approve" size="sm">
+                            Approve
+                          </Button>
+                          <Button type="submit" name="decision" value="decline" size="sm" variant="outline">
+                            Decline
+                          </Button>
+                        </form>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Flagged Doubts */}
       <Card>
         <CardHeader>
-          <CardTitle>Mentor insights</CardTitle>
-          <CardDescription>
-            Mastery per concept (green mastered, blue secure, amber still building, grey not tried). Hint dependence: share of finished questions that needed a hint or the solution.
-          </CardDescription>
+          <CardTitle>Flagged Tutor Turns ({flaggedTurns.length})</CardTitle>
         </CardHeader>
-        <CardContent className="overflow-x-auto">
-          {ids.length === 0 ? (
-            <p className="text-sm text-ink-subtle">No students in {searchParams.cohort ? 'this cohort' : 'any cohort'} yet.</p>
+        <CardContent>
+          {flaggedTurns.length === 0 ? (
+            <p className="text-xs text-ink-subtle">No flagged doubts yet.</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Date</TableHead>
+                  <TableHead>Student</TableHead>
+                  <TableHead>Reason</TableHead>
+                  <TableHead sortable={false}>Question</TableHead>
+                  <TableHead sortable={false}>Review</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {flaggedTurns.map((t) => (
+                  <TableRow key={t.id}>
+                    <TableCell data-sort-value={t.createdAt.getTime()}>{formatIstDay(t.createdAt)}</TableCell>
+                    <TableCell>{studentMap.get(t.studentId)?.name ?? t.studentId}</TableCell>
+                    <TableCell>
+                      <Badge variant="warning">{t.reason ?? 'flagged'}</Badge>
+                    </TableCell>
+                    <TableCell className="whitespace-normal max-w-md text-xs">{t.question}</TableCell>
+                    <TableCell>
+                      {t.reviewedAt ? (
+                        <Badge variant="success">Reviewed</Badge>
+                      ) : (
+                        <form action={reviewFlaggedTurnAction} className="flex items-center gap-1.5">
+                          <input type="hidden" name="turnId" value={t.id} />
+                          <input
+                            name="reviewNote"
+                            placeholder="Note..."
+                            className="h-7 w-28 rounded border border-line-strong bg-surface px-2 text-xs text-ink"
+                          />
+                          <Button type="submit" size="sm" variant="outline">
+                            Mark Reviewed
+                          </Button>
+                        </form>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Concept Mastery */}
+      <Card>
+        <CardHeader>
+          <CardTitle>Recent Student Concept Mastery ({masteryRows.length})</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {masteryRows.length === 0 ? (
+            <p className="text-xs text-ink-subtle">No mastery records yet.</p>
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
                   <TableHead>Student</TableHead>
-                  {bank.concepts.map((c) => (
-                    <TableHead key={c.id} title={c.title} className="max-w-[5rem] truncate">
-                      {c.title}
-                    </TableHead>
-                  ))}
-                  <TableHead>Practised</TableHead>
-                  <TableHead>Hints</TableHead>
-                  <TableHead>Top slip</TableHead>
-                  <TableHead>Minutes</TableHead>
-                  <TableHead>Doubts</TableHead>
+                  <TableHead>Lesson</TableHead>
+                  <TableHead>Concept</TableHead>
+                  <TableHead>Mastery</TableHead>
+                  <TableHead>Updated</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {ids.map((id) => {
-                  const m = masteryOf(id);
-                  const i = insights(id, attempts, sessions, turns);
+                {masteryRows.map((m) => {
+                  const pct = Math.round(m.p * 100);
                   return (
-                    <TableRow key={id}>
-                      <TableCell className="font-medium">{name(id)}</TableCell>
-                      {bank.concepts.map((c) => (
-                        <TableCell key={c.id}>
-                          <span className={`inline-block min-w-[3rem] rounded-sm px-1.5 py-0.5 text-center text-xs ${cell(m[c.id])}`}>{m[c.id] === undefined ? '–' : pct(m[c.id]!)}</span>
-                        </TableCell>
-                      ))}
-                      <TableCell>
-                        {i.solved}/{i.practised}
+                    <TableRow key={m.id}>
+                      <TableCell>{studentMap.get(m.studentId)?.name ?? m.studentId}</TableCell>
+                      <TableCell>{m.lessonId}</TableCell>
+                      <TableCell>{m.conceptId}</TableCell>
+                      <TableCell data-sort-value={pct}>
+                        <Badge variant={pct >= 85 ? 'success' : pct >= 60 ? 'info' : 'neutral'}>
+                          {pct}%
+                        </Badge>
                       </TableCell>
-                      <TableCell>{i.practised ? pct(i.hintDependence) : '–'}</TableCell>
-                      <TableCell>{i.misconceptions[0] ? `${i.misconceptions[0][0]} ×${i.misconceptions[0][1]}` : '–'}</TableCell>
-                      <TableCell>{i.minutes}</TableCell>
-                      <TableCell>
-                        {i.doubts}
-                        {i.flagged > 0 && (
-                          <Badge variant="warning" className="ml-1">
-                            {i.flagged} flagged
-                          </Badge>
-                        )}
-                      </TableCell>
+                      <TableCell data-sort-value={m.updatedAt.getTime()}>{formatIstDay(m.updatedAt)}</TableCell>
                     </TableRow>
                   );
                 })}
@@ -181,62 +426,6 @@ export default async function AiClassesAdminPage({ searchParams }: { searchParam
           )}
         </CardContent>
       </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Flagged doubts</CardTitle>
-          <CardDescription>Redirected (off-topic, unsafe, personal) or answers that failed a maths or safety check.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {flagged.length === 0 ? (
-            <p className="text-sm text-ink-subtle">Nothing flagged.</p>
-          ) : (
-            <ul className="divide-y divide-line text-sm">
-              {flagged.map((t) => (
-                <li key={t.id} className="space-y-1 py-2">
-                  <p>
-                    <span className="font-medium text-ink">{name(t.studentId)}</span> <Badge variant="warning">{t.reason ?? 'flagged'}</Badge> <span className="text-ink-subtle">{t.beatId} · {t.createdAt.toISOString().slice(0, 16).replace('T', ' ')} UTC</span>
-                  </p>
-                  <p className="text-ink">Q: {t.question}</p>
-                  <p className="text-ink-muted">A: {t.answer || '(no answer)'}</p>
-                </li>
-              ))}
-            </ul>
-          )}
-        </CardContent>
-      </Card>
-
-      <Fold title="Weekly parent summaries" description={<>Drafted from this week&apos;s numbers only (no doubt text). Edit and approve; then share it with the parent yourself.</>}>
-        <form action={draftSummaries}>
-          <button className="rounded-md border border-line px-3 py-1.5 text-sm font-medium">Draft this week&apos;s summaries</button>
-        </form>
-        {summaries.map((s) => (
-          <form key={s.id} action={approveSummary} className="space-y-2">
-            <input type="hidden" name="id" value={s.id} />
-            <p className="text-sm font-medium text-ink">
-              {name(s.studentId)} <Badge variant={s.status === 'approved' ? 'success' : 'neutral'}>{s.status}</Badge>
-            </p>
-            <textarea name="text" defaultValue={s.text} rows={3} maxLength={2000} className="w-full rounded-md border border-line p-2 text-sm" />
-            <button className="rounded-md border border-line px-3 py-1.5 text-sm font-medium">{s.status === 'approved' ? 'Save' : 'Approve'}</button>
-          </form>
-        ))}
-      </Fold>
-
-      <Fold title="Content review" description={<>Lesson beats and practice questions written by AI. <Badge variant="warning">Needs teacher review</Badge> until a teacher checks them and sets reviewStatus to approved in content/{LESSON}.</>}>
-        <p>
-          Beats awaiting review: <span className="font-medium">{draftBeats}</span> of {lesson.beats.length}. Questions awaiting review: <span className="font-medium">{draftQuestions.length}</span> of {bank.questions.length}.
-        </p>
-        <details>
-          <summary className="cursor-pointer text-ink-muted">Show questions</summary>
-          <ul className="mt-2 space-y-1">
-            {draftQuestions.map((q) => (
-              <li key={q.id}>
-                <span className="font-mono text-xs text-ink-subtle">{q.id}</span> {q.prompt} <span className="text-ink-muted">→ {q.answer}</span>
-              </li>
-            ))}
-          </ul>
-        </details>
-      </Fold>
     </div>
   );
 }

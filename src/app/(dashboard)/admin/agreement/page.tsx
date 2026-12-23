@@ -1,134 +1,386 @@
-import { prisma } from '@/lib/prisma';
-import { getInactiveUserIds } from '@/lib/user-status';
-import { saveAgreement, saveEmailNote } from '@/lib/agreement-actions';
-import { formatIst } from '@/lib/ist';
+import Link from 'next/link';
+import { revalidatePath } from 'next/cache';
+import { redirect } from 'next/navigation';
+import { ConsentMethod, Role, type ConsentPurpose } from '@prisma/client';
+import { requireRole } from '@/modules/identity/guards';
+import { CONSENT_NOTICE_VERSION, grantConsent } from '@/modules/identity/consent';
+import { isUserMinor } from '@/modules/identity/age';
+import { prisma } from '@/modules/platform/prisma';
+import { recordAudit } from '@/modules/platform/audit';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { SubmitButton } from '@/components/form';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 
-type Audience = 'STUDENT' | 'TEACHER';
+const inputClass =
+  'h-9 w-full rounded-md border border-line-strong bg-surface px-3 text-sm text-ink placeholder:text-ink-subtle focus:border-primary-600 focus:outline-none';
 
-/** One audience's agreement: the text to edit, and who has agreed to the current version. */
-async function AgreementSection({ audience }: { audience: Audience }) {
-  const who = audience === 'STUDENT' ? 'student' : 'teacher';
-  const [latest, all] = await Promise.all([
-    prisma.agreement.findFirst({ where: { audience }, orderBy: { createdAt: 'desc' }, include: { acceptances: true } }),
-    prisma.user.findMany({ where: { role: audience, ...(audience === 'STUDENT' && { trialEndsAt: null }) }, select: { id: true, name: true }, orderBy: { name: 'asc' } }),
+const PURPOSES: ConsentPurpose[] = ['CLASSES', 'RECORDING', 'AI_ANALYSIS', 'AI_TUTOR', 'WHATSAPP'];
+
+export default async function AdminAgreementPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ status?: string; error?: string }>;
+}) {
+  const { status = 'active', error } = await searchParams;
+
+  const [allStudentRows, allStudents, guardians, consents, pendingVerifications] = await Promise.all([
+    prisma.user.findMany({
+      where: { role: Role.STUDENT, isActive: true, deletedAt: null },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        role: true,
+        dateOfBirth: true,
+        studentGuardians: {
+          where: { verifiedAt: { not: null } },
+          include: { guardian: { select: { id: true, name: true } } },
+          orderBy: { isPrimary: 'desc' },
+        },
+        consentsAsStudent: {
+          where: { withdrawnAt: null },
+          select: { id: true, purpose: true },
+        },
+      },
+      orderBy: { name: 'asc' },
+    }),
+    prisma.user.findMany({
+      where: { role: Role.STUDENT, isActive: true, deletedAt: null },
+      select: { id: true, name: true },
+      orderBy: { name: 'asc' },
+    }),
+    prisma.user.findMany({
+      where: { role: Role.GUARDIAN, isActive: true, deletedAt: null },
+      select: { id: true, name: true },
+      orderBy: { name: 'asc' },
+    }),
+    prisma.consent.findMany({
+      where:
+        status === 'active'
+          ? { withdrawnAt: null }
+          : status === 'withdrawn'
+            ? { withdrawnAt: { not: null } }
+            : undefined,
+      include: {
+        student: { select: { id: true, name: true } },
+        guardian: { select: { id: true, name: true } },
+      },
+      orderBy: { grantedAt: 'desc' },
+      take: 100,
+    }),
+    prisma.guardianStudent.count({ where: { verifiedAt: null } }),
   ]);
-  const inactive = await getInactiveUserIds(all.map((s) => s.id));
-  const people = all.filter((s) => !inactive.has(s.id));
-  const agreedAt = new Map(latest?.acceptances.map((a) => [a.userId, a.acceptedAt]) ?? []);
-  const agreed = people.filter((s) => agreedAt.has(s.id)).length;
+
+  const minorStudents = allStudentRows.filter((s) => isUserMinor(s.dateOfBirth, s.role));
+  const activeConsentsCount = await prisma.consent.count({ where: { withdrawnAt: null } });
+  const withdrawnConsentsCount = await prisma.consent.count({ where: { withdrawnAt: { not: null } } });
+  const compliantMinors = minorStudents.filter((s) =>
+    s.consentsAsStudent.some((c) => c.purpose === 'CLASSES'),
+  ).length;
+
+  async function recordSignedConsent(formData: FormData) {
+    'use server';
+    const actor = await requireRole('ADMIN');
+    const studentId = String(formData.get('studentId') ?? '');
+    const guardianId = String(formData.get('guardianId') ?? '');
+    const purpose = String(formData.get('purpose') ?? '') as ConsentPurpose;
+    const noticeVersion = String(formData.get('noticeVersion') ?? CONSENT_NOTICE_VERSION).trim() || CONSENT_NOTICE_VERSION;
+    const evidenceUrl = String(formData.get('evidenceUrl') ?? '').trim();
+
+    if (!studentId || !guardianId || !PURPOSES.includes(purpose)) return;
+    if (evidenceUrl.length < 3) {
+      redirect('/admin/agreement?error=Signed+form+evidence+URL+or+reference+is+required+for+offline+consent.');
+    }
+
+    const link = await prisma.guardianStudent.findUnique({
+      where: { guardianId_studentId: { guardianId, studentId } },
+      select: { verifiedAt: true },
+    });
+    if (!link?.verifiedAt) {
+      redirect('/admin/agreement?error=Selected+guardian+must+have+a+verified+link+to+the+student+first.');
+    }
+
+    await prisma.$transaction(async (tx) => {
+      await grantConsent(tx, {
+        studentId,
+        guardianId,
+        purpose,
+        noticeVersion,
+        method: ConsentMethod.SIGNED_FORM,
+        evidenceUrl,
+      });
+      await recordAudit(
+        tx,
+        actor.id,
+        'consent.signed_form_recorded',
+        `Recorded SIGNED_FORM ${purpose} consent (${noticeVersion}, ref: ${evidenceUrl}) for ${studentId}`,
+      );
+    });
+    revalidatePath('/admin/agreement');
+  }
+
+  async function withdrawConsent(formData: FormData) {
+    'use server';
+    const actor = await requireRole('ADMIN');
+    const id = String(formData.get('id') ?? '');
+    if (!id) return;
+
+    await prisma.$transaction(async (tx) => {
+      const c = await tx.consent.update({
+        where: { id },
+        data: { withdrawnAt: new Date() },
+        select: { purpose: true, studentId: true },
+      });
+      await recordAudit(
+        tx,
+        actor.id,
+        'consent.withdrawn',
+        `Admin recorded withdrawal of ${c.purpose} consent for ${c.studentId}`,
+      );
+    });
+    revalidatePath('/admin/agreement');
+  }
 
   return (
-    <>
-      <Card>
-        <CardHeader>
-          <CardTitle>{audience === 'STUDENT' ? 'Student agreement' : 'Teacher agreement'}</CardTitle>
-          <CardDescription>
-            {audience === 'STUDENT' ? 'Your terms for families (fees, attendance, refunds).' : 'Your terms for teachers (pay, punctuality, leave, conduct).'} {who === 'student' ? 'Students' : 'Teachers'} see it on
-            their dashboard and click I agree.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form action={saveAgreement} className="flex flex-col gap-3">
-            <input type="hidden" name="audience" value={audience} />
-            <textarea
-              name="body"
-              required
-              maxLength={10000}
-              defaultValue={latest?.body ?? ''}
-              aria-label={`${who} agreement`}
-              className="min-h-48 rounded-md border border-line-strong bg-surface px-3 py-2 text-sm text-ink focus:border-primary-500 focus:outline-none"
-            />
-            <p className="text-xs text-ink-subtle">{latest ? `Current version saved ${formatIst(latest.createdAt)}. Saving a change asks every ${who} to agree again.` : 'Nothing saved yet.'}</p>
-            <div>
-              <SubmitButton>Save</SubmitButton>
-            </div>
-          </form>
-        </CardContent>
-      </Card>
-      {latest && (
+    <div className="space-y-6">
+      <PageHeader
+        title="Agreements & DPDP Consents"
+        description="Audit student consent coverage, record verified offline signed forms, and process consent withdrawals. Online consents are granted by parents on /guardian/consents."
+        action={
+          <Link
+            href="/admin/guardians"
+            className="inline-flex h-9 items-center rounded-md border border-line bg-surface px-3 text-xs font-medium text-ink hover:bg-surface-muted"
+          >
+            Manage Guardians
+          </Link>
+        }
+      />
+
+      {error && (
+        <div className="rounded-xl border border-danger/30 bg-danger-soft px-4 py-3 text-xs font-medium text-danger">
+          {error}
+        </div>
+      )}
+
+      {/* Summary Strip */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Card>
-          <CardHeader>
-            <CardTitle>
-              Agreed {agreed} of {people.length}
-            </CardTitle>
-            <CardDescription>{who === 'student' ? 'Students' : 'Teachers'}, for the current version.</CardDescription>
-          </CardHeader>
           <CardContent>
-            <ul className="flex flex-col divide-y divide-line text-sm">
-              {people.map((s) => {
-                const at = agreedAt.get(s.id);
-                return (
-                  <li key={s.id} className="flex items-center justify-between py-2">
-                    <span className="font-medium text-ink">{s.name}</span>
-                    {at ? <Badge variant="success">Agreed {formatIst(at)}</Badge> : <Badge variant="warning">Not yet</Badge>}
-                  </li>
-                );
-              })}
-            </ul>
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Minor Coverage</div>
+            <div className="mt-1.5 text-2xl font-bold text-emerald-600">
+              {compliantMinors} / {minorStudents.length}
+            </div>
+            <div className="mt-1 text-xs text-ink-muted">Have active CLASSES consent</div>
           </CardContent>
         </Card>
-      )}
-    </>
-  );
-}
+        <Card>
+          <CardContent>
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Active Consents</div>
+            <div className="mt-1.5 text-2xl font-bold text-primary-600">{activeConsentsCount}</div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardContent>
+            <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Withdrawn</div>
+            <div className="mt-1.5 text-2xl font-bold text-ink">{withdrawnConsentsCount}</div>
+          </CardContent>
+        </Card>
+        <Link href="/admin/guardians" className="block transition-transform hover:-translate-y-0.5">
+          <Card className="h-full hover:border-primary-600/40">
+            <CardContent>
+              <div className="text-xs font-medium uppercase tracking-wide text-ink-subtle">Pending Verifications</div>
+              <div className="mt-1.5 text-2xl font-bold text-warning">{pendingVerifications}</div>
+            </CardContent>
+          </Card>
+        </Link>
+      </div>
 
-// Agreements for students and for teachers: admin writes them, each side agrees on their dashboard.
-// Saving a change asks everyone on that side to agree again. Also the notes in families' emails.
-export default async function AdminAgreementPage() {
-  const [policy, welcome] = await Promise.all([
-    prisma.appSetting.findUnique({ where: { key: 'email.cancellationPolicy' } }),
-    prisma.appSetting.findUnique({ where: { key: 'email.welcomeNote' } }),
-  ]);
-
-  return (
-    <div className="flex max-w-3xl flex-col gap-6">
-      <PageHeader title="Agreements" description="Terms students and teachers agree to on their dashboard, and the notes in families’ emails." />
-      <AgreementSection audience="STUDENT" />
-      <AgreementSection audience="TEACHER" />
+      {/* Minor Consent Coverage Matrix (Read-only audit view) */}
       <Card>
         <CardHeader>
-          <CardTitle>Cancellation policy in reminder emails</CardTitle>
-          <CardDescription>A short note at the foot of the families’ reminder emails 30 minutes before each class. Leave empty to leave it off.</CardDescription>
+          <CardTitle>Minor Student Consent Coverage ({minorStudents.length})</CardTitle>
         </CardHeader>
         <CardContent>
-          <form action={saveEmailNote} className="flex flex-col gap-3">
-            <input type="hidden" name="key" value="email.cancellationPolicy" />
-            <textarea
-              name="value"
-              maxLength={600}
-              defaultValue={policy?.value ?? ''}
-              placeholder="e.g. Please cancel at least 12 hours before the class from your dashboard."
-              className="min-h-20 rounded-md border border-line-strong bg-surface px-3 py-2 text-sm text-ink focus:border-primary-500 focus:outline-none"
-            />
+          {minorStudents.length === 0 ? (
+            <p className="py-4 text-sm text-ink-muted">No active minor students.</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Student</TableHead>
+                  <TableHead>Verified Guardian</TableHead>
+                  {PURPOSES.map((p) => (
+                    <TableHead key={p}>{p}</TableHead>
+                  ))}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {minorStudents.map((s) => {
+                  const primaryGuardian = s.studentGuardians[0]?.guardian;
+                  const activeByPurpose = new Map(s.consentsAsStudent.map((c) => [c.purpose, c.id]));
+
+                  return (
+                    <TableRow key={s.id}>
+                      <TableCell>
+                        <Link href={`/admin/students/${s.id}`} className="font-medium text-primary-600 hover:underline">
+                          {s.name}
+                        </Link>
+                        <div className="text-xs text-ink-subtle">{s.email}</div>
+                      </TableCell>
+                      <TableCell>
+                        {primaryGuardian ? (
+                          <span className="text-xs font-medium text-ink">{primaryGuardian.name}</span>
+                        ) : (
+                          <Link href="/admin/guardians" className="text-xs font-medium text-danger hover:underline">
+                            Link &amp; verify guardian →
+                          </Link>
+                        )}
+                      </TableCell>
+                      {PURPOSES.map((purpose) => {
+                        const existingId = activeByPurpose.get(purpose);
+                        return (
+                          <TableCell key={purpose}>
+                            {existingId ? (
+                              <Badge variant="success">Active</Badge>
+                            ) : (
+                              <Badge variant="neutral">Missing</Badge>
+                            )}
+                          </TableCell>
+                        );
+                      })}
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Record Offline Signed Form */}
+      <Card>
+        <CardHeader>
+          <CardTitle>Record Offline Signed Consent Form (SIGNED_FORM)</CardTitle>
+        </CardHeader>
+        <CardContent>
+          <form action={recordSignedConsent} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
             <div>
-              <SubmitButton>Save</SubmitButton>
+              <label className="block text-[11px] font-medium text-ink-muted">Student</label>
+              <select name="studentId" required className={`mt-1 ${inputClass}`}>
+                <option value="">Select student…</option>
+                {allStudents.map((s) => (
+                  <option key={s.id} value={s.id}>{s.name}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-ink-muted">Verified guardian</label>
+              <select name="guardianId" required className={`mt-1 ${inputClass}`}>
+                <option value="">Select guardian…</option>
+                {guardians.map((g) => (
+                  <option key={g.id} value={g.id}>{g.name}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-ink-muted">Purpose</label>
+              <select name="purpose" required className={`mt-1 ${inputClass}`}>
+                {PURPOSES.map((p) => (
+                  <option key={p} value={p}>{p}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-ink-muted">Signed form evidence (required)</label>
+              <input
+                name="evidenceUrl"
+                required
+                minLength={3}
+                placeholder="Form # or Drive/R2 URL"
+                className={`mt-1 ${inputClass}`}
+              />
+              <input type="hidden" name="noticeVersion" value={CONSENT_NOTICE_VERSION} />
+            </div>
+            <div className="flex items-end">
+              <Button type="submit" className="w-full">Record Signed Form</Button>
             </div>
           </form>
         </CardContent>
       </Card>
+
+      {/* Consent Audit History */}
       <Card>
-        <CardHeader>
-          <CardTitle>Note in the welcome email</CardTitle>
-          <CardDescription>Added to the email families get when a new batch is set up for their child. Leave empty to leave it off.</CardDescription>
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+          <CardTitle>Consent Audit Trail ({consents.length})</CardTitle>
+          <div className="flex items-center gap-1 rounded-lg border border-line bg-surface p-1 text-xs">
+            {(['active', 'withdrawn', 'all'] as const).map((tab) => (
+              <Link
+                key={tab}
+                href={`/admin/agreement?status=${tab}`}
+                className={`rounded-md px-2.5 py-1 font-medium capitalize ${
+                  status === tab ? 'bg-primary-600 text-white' : 'text-ink-muted hover:text-ink'
+                }`}
+              >
+                {tab}
+              </Link>
+            ))}
+          </div>
         </CardHeader>
         <CardContent>
-          <form action={saveEmailNote} className="flex flex-col gap-3">
-            <input type="hidden" name="key" value="email.welcomeNote" />
-            <textarea
-              name="value"
-              maxLength={600}
-              defaultValue={welcome?.value ?? ''}
-              placeholder="e.g. Please keep a notebook and a pencil ready for every class."
-              className="min-h-20 rounded-md border border-line-strong bg-surface px-3 py-2 text-sm text-ink focus:border-primary-500 focus:outline-none"
-            />
-            <div>
-              <SubmitButton>Save</SubmitButton>
-            </div>
-          </form>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Student</TableHead>
+                <TableHead>Guardian</TableHead>
+                <TableHead>Purpose</TableHead>
+                <TableHead>Method</TableHead>
+                <TableHead>Version / Evidence</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead className="text-right">Action</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {consents.map((c) => (
+                <TableRow key={c.id}>
+                  <TableCell>
+                    <Link href={`/admin/students/${c.student.id}`} className="font-medium text-primary-600 hover:underline">
+                      {c.student.name}
+                    </Link>
+                  </TableCell>
+                  <TableCell>{c.guardian.name}</TableCell>
+                  <TableCell><Badge variant="info">{c.purpose}</Badge></TableCell>
+                  <TableCell className="text-xs text-ink-muted">{c.method}</TableCell>
+                  <TableCell className="text-xs text-ink-muted">
+                    {c.noticeVersion}{c.evidenceUrl ? ` · ${c.evidenceUrl}` : ''}
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant={c.withdrawnAt ? 'danger' : 'success'}>
+                      {c.withdrawnAt ? 'Withdrawn' : 'Active'}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="text-right">
+                    {!c.withdrawnAt && (
+                      <form action={withdrawConsent}>
+                        <input type="hidden" name="id" value={c.id} />
+                        <Button type="submit" size="sm" variant="ghost" className="text-danger hover:bg-danger-soft">
+                          Withdraw
+                        </Button>
+                      </form>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+              {consents.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={7} className="text-ink-muted">
+                    No consent records match this filter.
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
         </CardContent>
       </Card>
     </div>

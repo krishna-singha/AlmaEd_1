@@ -1,355 +1,681 @@
-import { auth } from '@/lib/auth';
-import { prisma } from '@/lib/prisma';
-import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { PageTabs, pickTab } from '@/components/ui/fold';
-import { EmptyState } from '@/components/ui/empty-state';
-import { CalendarIcon, VideoIcon } from '@/components/ui/icons';
-import { ClassPlayer, RecordingChip } from '@/components/class-player';
-import { formatIstDayLabel, formatIstTime, startOfTodayIst } from '@/lib/ist';
-import { StartClass } from './start-class';
-import { ObsSetup } from './obs-setup';
-import { AttendanceForm } from '@/components/attendance-form';
-import { ClassNoteForm } from '@/components/class-note-form';
-import { MissingNotesCard } from '@/components/missing-notes-card';
-import { ExtraClassApprovals } from '@/components/extra-class';
-import { RescheduleNotice } from '@/components/reschedule';
-import { meetNotesToken, type Analysis } from '@/lib/meet-notes';
-import { PasteMeetNotes } from '@/components/paste-meet-notes';
 import Link from 'next/link';
-import { CLASS_MINUTES } from '@/lib/class-status';
-import { tableView, type TableParams } from '@/lib/table-view';
-import { SortHead, TablePager, TableSearch } from '@/components/table-controls';
+import { revalidatePath } from 'next/cache';
+import { redirect } from 'next/navigation';
+import type { AttendanceStatus } from '@prisma/client';
+import { requireRole } from '@/modules/identity/guards';
+import { prisma } from '@/modules/platform/prisma';
+import { isJoinWindowOpen } from '@/modules/meetings/join-window';
+import { JoinMeetButton } from '@/components/join-meet-button';
+import { isPresentStatus } from '@/modules/learning/attendance';
+import { saveAndAnalyseTranscript } from '@/modules/insights/transcript-action';
+import { formatIstDay, formatIstTime } from '@/shared/ist';
+import { FlashBanner } from '@/components/flash-banner';
+import { PageHeader } from '@/components/ui/page-header';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { OBS_RECORDING } from '@/lib/recording-switch';
+import { Badge, ClassStatusBadge } from '@/components/ui/badge';
+import { Button, buttonVariants } from '@/components/ui/button';
+import { RecordingPlayer } from '@/components/recording-player';
+import { RecordingStagingUploader } from '@/components/recording-staging-uploader';
 
-const WEEK_MS = 7 * 24 * 3600e3;
+export const dynamic = 'force-dynamic';
 
-// The teacher's classes for the coming week, each started from here: Meet opens and the class is
-// streamed from OBS to the AlmaEd YouTube channel, so every class is recorded. Below, the
-// recordings of earlier classes.
-// One part at a time: this week's classes to start first, setup last.
-const TABS = [
-  { id: 'week', label: 'This week' },
-  { id: 'attendance', label: 'Attendance and notes' },
-  { id: 'past', label: 'Past classes' },
-  { id: 'recordings', label: 'Recordings' },
-  { id: 'setup', label: OBS_RECORDING ? 'OBS and Meet notes setup' : 'Meet notes setup' },
-] as const;
+type TabKey = 'attendance' | 'upcoming' | 'history';
 
-export default async function TeacherClassesPage({ searchParams }: { searchParams: TableParams }) {
-  const session = await auth();
-  const teacherId = session!.user.id;
-  const today = startOfTodayIst();
+type SearchParams = Promise<{
+  tab?: string;
+  batchId?: string;
+  q?: string;
+  filter?: string;
+  ok?: string;
+  error?: string;
+}>;
+
+const inputClass =
+  'h-9 w-full rounded-lg border border-line-strong bg-surface px-3 text-xs text-ink placeholder:text-ink-subtle focus:border-primary-600 focus:outline-none';
+
+function buildUrl(params: Record<string, string | undefined>): string {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v) qs.set(k, v);
+  }
+  const s = qs.toString();
+  return s ? `/teacher/classes?${s}` : '/teacher/classes';
+}
+
+export default async function TeacherClassesPage({ searchParams }: { searchParams: SearchParams }) {
+  const actor = await requireRole('TEACHER');
+  const sp = await searchParams;
+  const tab: TabKey =
+    sp.tab === 'upcoming' || sp.tab === 'history' ? sp.tab : 'attendance';
+  const batchId = (sp.batchId ?? '').trim();
+  const q = (sp.q ?? '').trim().toLowerCase();
+  const filter = sp.filter === 'pending' ? 'pending' : 'all';
 
   const now = new Date();
-  const [classes, past, toMark, history] = await Promise.all([
-    prisma.class.findMany({
-      where: { batch: { teacherId, archivedAt: null }, status: 'SCHEDULED', scheduledAt: { gte: today, lt: new Date(today.getTime() + WEEK_MS) } },
-      include: { batch: { select: { name: true, meetLink: true, autoRecordAt: true } }, recording: { select: { status: true, consentConfirmedAt: true } } },
-      orderBy: { scheduledAt: 'asc' },
+  const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+
+  const [batches, rawClasses] = await Promise.all([
+    prisma.batch.findMany({
+      where: {
+        archivedAt: null,
+        OR: [{ teacherId: actor.id }, { coTeachers: { some: { teacherId: actor.id } } }],
+      },
+      select: { id: true, name: true },
+      orderBy: { name: 'asc' },
     }),
-    prisma.classRecording.findMany({
-      where: { teacherId, isTest: false, scheduledAt: { lt: today } },
-      include: { class: { select: { id: true, topic: true, batch: { select: { name: true } } } } },
-      orderBy: { scheduledAt: 'desc' },
-      take: 20,
-    }),
-    // Classes of the last 7 days that have started, theirs or taken by them, to mark attendance.
     prisma.class.findMany({
       where: {
-        OR: [{ batch: { teacherId } }, { takenById: teacherId }, { batch: { coTeachers: { some: { teacherId } } } }],
-        batch: { archivedAt: null },
-        status: { in: ['SCHEDULED', 'COMPLETED'] },
-        scheduledAt: { gte: new Date(now.getTime() - WEEK_MS), lte: now },
+        status: { not: 'REMOVED' },
+        OR: [
+          { teacherId: actor.id },
+          { batch: { coTeachers: { some: { teacherId: actor.id } } } },
+        ],
+        ...(batchId ? { batchId } : {}),
+        scheduledAt: { gte: thirtyDaysAgo },
       },
       include: {
-        batch: { select: { name: true, students: { select: { student: { select: { id: true, name: true } } } } } },
-        attendance: { select: { studentId: true, present: true } },
-        note: { select: { covered: true, homework: true, familyNote: true } },
+        batch: {
+          select: {
+            id: true,
+            name: true,
+            students: {
+              select: { student: { select: { id: true, name: true } } },
+              orderBy: { student: { name: 'asc' } },
+            },
+          },
+        },
+        attendance: { select: { studentId: true, status: true } },
+        note: { select: { covered: true, homework: true, familyNote: true, updatedAt: true } },
+        transcript: { select: { status: true, analysedAt: true } },
+        _count: { select: { materials: true } },
       },
       orderBy: { scheduledAt: 'desc' },
-    }),
-    // Every class of theirs that has ended, last 12 months: the searchable list at the bottom.
-    prisma.class.findMany({
-      where: {
-        OR: [{ batch: { teacherId } }, { takenById: teacherId }, { batch: { coTeachers: { some: { teacherId } } } }],
-        scheduledAt: { gte: new Date(now.getTime() - 365 * 864e5), lt: new Date(now.getTime() - CLASS_MINUTES * 60e3) },
-      },
-      select: {
-        id: true,
-        scheduledAt: true,
-        topic: true,
-        status: true,
-        batch: { select: { id: true, name: true, students: { select: { student: { select: { name: true } } } } } },
-        attendance: { select: { present: true } },
-        note: { select: { classId: true } },
-        recording: { select: { status: true } },
-      },
+      take: 100,
     }),
   ]);
-  // Past classes: search, a notes filter, sortable columns and pages (lib/table-view.ts), newest first.
-  const path = '/teacher/classes';
-  const view = tableView(
-    history.filter((c) => !searchParams.notes || (searchParams.notes === 'written') === !!c.note),
-    searchParams,
-    {
-      search: (c) => [c.batch.name, c.topic, ...c.batch.students.map((s) => s.student.name)].filter(Boolean).join(' '),
-      sorts: { date: (c) => c.scheduledAt.getTime(), batch: (c) => c.batch.name.trim().toLowerCase() },
-      sort: 'date',
-      dir: 'desc',
-    },
-  );
-  // AI summaries of these classes, from the Meet notes extension or pasted Gemini notes.
-  const [transcripts, me] = await Promise.all([
-    prisma.classTranscript.findMany({ where: { classId: { in: toMark.map((c) => c.id) } }, select: { classId: true, analysis: true, analysedAt: true } }),
-    prisma.user.findUnique({ where: { id: teacherId }, select: { passwordHash: true } }),
-  ]);
-  const summaryOf = new Map(transcripts.map((t) => [t.classId, t]));
 
-  // A search, sort or page of the past classes table stays on its tab.
-  const tab = pickTab(TABS, searchParams.tab, searchParams.q || searchParams.sort || searchParams.page || searchParams.notes ? 'past' : 'week');
+  const classes = q
+    ? rawClasses.filter((c) => {
+        const hay = [
+          c.batch.name,
+          c.topic ?? '',
+          ...c.batch.students.map((s) => s.student.name),
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(q);
+      })
+    : rawClasses;
+
+  const upcoming = classes
+    .filter((c) => c.scheduledAt >= now && c.status === 'SCHEDULED')
+    .sort((a, b) => a.scheduledAt.getTime() - b.scheduledAt.getTime());
+
+  const startedOrPast = classes.filter(
+    (c) => (c.scheduledAt <= now || c.status !== 'SCHEDULED') && c.status !== 'CANCELLED',
+  );
+  const needsAttendance = startedOrPast.filter((c) => c.attendance.length === 0);
+  const attendanceSavedCount = startedOrPast.length - needsAttendance.length;
+  const aiOrRecordedCount = classes.filter(
+    (c) => Boolean(c.driveRecordingUrl) || Boolean(c.geminiDocId) || c.transcript?.status === 'READY',
+  ).length;
+
+  const visiblePastForms = filter === 'pending' ? needsAttendance : startedOrPast.slice(0, 20);
+
+  async function saveAttendanceAndNotes(formData: FormData) {
+    'use server';
+    const teacher = await requireRole('TEACHER');
+    const classId = String(formData.get('classId') ?? '').trim();
+    if (!classId) return;
+
+    const cls = await prisma.class.findFirst({
+      where: {
+        id: classId,
+        OR: [
+          { teacherId: teacher.id },
+          { batch: { coTeachers: { some: { teacherId: teacher.id } } } },
+        ],
+      },
+      include: { batch: { select: { students: { select: { studentId: true } } } } },
+    });
+    if (!cls || cls.status === 'CANCELLED' || cls.status === 'REMOVED' || cls.scheduledAt > new Date()) {
+      redirect('/teacher/classes?error=Cannot+mark+attendance+for+a+cancelled+or+future+class.');
+    }
+
+    const covered = String(formData.get('covered') ?? '').trim() || null;
+    const homework = String(formData.get('homework') ?? '').trim() || null;
+    const familyNote = String(formData.get('familyNote') ?? '').trim() || null;
+    const ts = new Date();
+
+    await prisma.$transaction(async (tx) => {
+      for (const s of cls.batch.students) {
+        const raw = String(formData.get(`status_${s.studentId}`) ?? 'PRESENT');
+        const status: AttendanceStatus =
+          raw === 'LATE' || raw === 'ABSENT' || raw === 'EXCUSED' ? raw : 'PRESENT';
+        await tx.attendance.upsert({
+          where: { classId_studentId: { classId, studentId: s.studentId } },
+          update: { status, markedById: teacher.id, markedAt: ts },
+          create: { classId, studentId: s.studentId, status, markedById: teacher.id, markedAt: ts },
+        });
+      }
+
+      if (covered || homework || familyNote) {
+        await tx.classNote.upsert({
+          where: { classId },
+          update: { covered, homework, familyNote, teacherId: teacher.id },
+          create: { classId, teacherId: teacher.id, covered, homework, familyNote },
+        });
+      }
+
+      if (cls.status === 'SCHEDULED' && cls.scheduledAt <= ts) {
+        await tx.class.update({
+          where: { id: classId },
+          data: { status: 'COMPLETED' },
+        });
+      }
+    });
+
+    revalidatePath('/teacher/classes');
+    revalidatePath(`/teacher/batches/${cls.batchId}`);
+    redirect('/teacher/classes?ok=Attendance+and+notes+saved.');
+  }
+
+  async function generateTranscriptNotes(formData: FormData) {
+    'use server';
+    const teacher = await requireRole('TEACHER');
+    const classId = String(formData.get('classId') ?? '').trim();
+    if (!classId) return;
+
+    const cls = await prisma.class.findFirst({
+      where: {
+        id: classId,
+        OR: [
+          { teacherId: teacher.id },
+          { batch: { coTeachers: { some: { teacherId: teacher.id } } } },
+        ],
+      },
+      select: { id: true, batchId: true },
+    });
+    if (!cls) {
+      redirect('/teacher/classes?error=Not+authorized+for+this+class.');
+    }
+
+    const file = formData.get('transcriptFile');
+    let rawText = String(formData.get('transcriptText') ?? '').trim();
+    if (file instanceof File && file.size > 0) {
+      rawText = await file.text();
+    }
+
+    if (rawText.trim().length < 20) {
+      redirect('/teacher/classes?error=Upload+a+.txt/.vtt+file+or+paste+at+least+20+characters+of+transcript.');
+    }
+
+    const res = await saveAndAnalyseTranscript({
+      classId: cls.id,
+      teacherId: teacher.id,
+      rawText,
+    });
+
+    revalidatePath('/teacher/classes');
+    revalidatePath('/teacher/recordings');
+    revalidatePath(`/teacher/batches/${cls.batchId}`);
+    if (res.analysed) {
+      redirect('/teacher/classes?ok=AI+notes+generated+from+transcript.');
+    }
+    redirect(`/teacher/classes?ok=Transcript+saved+(AI+note:+${encodeURIComponent(res.errorMessage ?? 'pending')}).`);
+  }
+
   return (
-    <div className="flex flex-col gap-6">
-      <PageHeader title="Classes" description={OBS_RECORDING ? 'Start each class here: Meet opens and the class is recorded from OBS. Times are in IST.' : 'Join each class here. Times are in IST.'} />
-      <RescheduleNotice message={searchParams.reschedule} />
-      <PageTabs tabs={TABS} current={tab} href={(id) => `${path}?tab=${id}`} />
-      {tab === 'week' && (
-        <>
-          <MissingNotesCard teacherId={teacherId} />
-          <ExtraClassApprovals teacherId={teacherId} />
-          <Card>
-            <CardHeader>
-              <CardTitle>Today and this week</CardTitle>
-            </CardHeader>
-            <CardContent>
-              {classes.length === 0 ? (
-                <EmptyState icon={<CalendarIcon className="h-8 w-8" />} title="No classes this week" description="Classes appear here once admin schedules them." />
-              ) : (
-                <ul className="flex flex-col divide-y divide-line">
-                  {classes.map((cls) => (
-                    <li key={cls.id} className="flex flex-col gap-3 py-4 sm:flex-row sm:items-start sm:justify-between">
-                      <div className="flex flex-col gap-0.5 text-sm">
-                        <span className="flex items-baseline gap-2">
-                          <span className="font-semibold text-ink">{formatIstDayLabel(cls.scheduledAt)}</span>
-                          <span className="tabular-nums text-ink-subtle">{formatIstTime(cls.scheduledAt)} IST</span>
-                        </span>
-                        <span className="text-ink-muted">
-                          {cls.batch.name}
-                          {cls.topic && ` · ${cls.topic}`}
-                        </span>
-                      </div>
-                      <div className="sm:max-w-sm">
-                        <StartClass
-                          classId={cls.id}
-                          meetLink={cls.meetLink ?? cls.batch.meetLink}
-                          status={cls.recording?.status ?? null}
-                          consentGiven={Boolean(cls.recording?.consentConfirmedAt)}
-                          auto={Boolean(cls.batch.autoRecordAt)}
-                        />
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
+    <div className="space-y-6">
+      <PageHeader
+        title="Attendance & Class Notes"
+        description="Mark student attendance, save teaching notes, upload recordings, and open class prep."
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1 rounded-lg border border-line bg-surface p-1 text-xs">
+              {(
+                [
+                  { key: 'attendance', label: `Attendance (${visiblePastForms.length})` },
+                  { key: 'upcoming', label: `Upcoming (${upcoming.length})` },
+                  { key: 'history', label: `Past 30d (${startedOrPast.length})` },
+                ] as const
+              ).map((t) => (
+                <Link
+                  key={t.key}
+                  href={buildUrl({ tab: t.key, batchId, q: sp.q, filter })}
+                  className={`rounded-md px-2.5 py-1 font-medium whitespace-nowrap ${
+                    tab === t.key ? 'bg-primary-600 text-white' : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  {t.label}
+                </Link>
+              ))}
+            </div>
+            <Link href="/teacher/recordings" className={buttonVariants({ size: 'sm', variant: 'outline' })}>
+              Recordings
+            </Link>
+          </div>
+        }
+      />
+
+      <FlashBanner message={sp.ok} variant="success" durationMs={5000} clearParams={['ok']} />
+      <FlashBanner message={sp.error} variant="danger" durationMs={7000} clearParams={['error']} />
+
+      {/* KPI Summary */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <Link
+          href={buildUrl({ tab: 'attendance', batchId, q: sp.q, filter: 'pending' })}
+          className="block transition-transform hover:-translate-y-0.5"
+        >
+          <Card className="h-full hover:border-amber-400">
+            <CardContent className="py-3">
+              <p className="text-xs text-ink-subtle">Needs Attendance</p>
+              <p className="mt-1 text-xl font-semibold text-amber-600">{needsAttendance.length}</p>
             </CardContent>
           </Card>
-        </>
-      )}
+        </Link>
+        <Link
+          href={buildUrl({ tab: 'upcoming', batchId, q: sp.q })}
+          className="block transition-transform hover:-translate-y-0.5"
+        >
+          <Card className="h-full hover:border-primary-600/40">
+            <CardContent className="py-3">
+              <p className="text-xs text-ink-subtle">Upcoming Classes</p>
+              <p className="mt-1 text-xl font-semibold text-ink">{upcoming.length}</p>
+            </CardContent>
+          </Card>
+        </Link>
+        <Link
+          href={buildUrl({ tab: 'history', batchId, q: sp.q })}
+          className="block transition-transform hover:-translate-y-0.5"
+        >
+          <Card className="h-full hover:border-emerald-400">
+            <CardContent className="py-3">
+              <p className="text-xs text-ink-subtle">Attendance Saved (30d)</p>
+              <p className="mt-1 text-xl font-semibold text-emerald-600">{attendanceSavedCount}</p>
+            </CardContent>
+          </Card>
+        </Link>
+        <Link href="/teacher/recordings" className="block transition-transform hover:-translate-y-0.5">
+          <Card className="h-full hover:border-primary-600/40">
+            <CardContent className="py-3">
+              <p className="text-xs text-ink-subtle">Recordings / AI Notes</p>
+              <p className="mt-1 text-xl font-semibold text-primary-600">{aiOrRecordedCount}</p>
+            </CardContent>
+          </Card>
+        </Link>
+      </div>
+
+      {/* Filters */}
+      <Card>
+        <CardContent className="py-3">
+          <form method="GET" className="flex flex-wrap items-center gap-2">
+            <input type="hidden" name="tab" value={tab} />
+            <input type="hidden" name="filter" value={filter} />
+            <select
+              name="batchId"
+              defaultValue={batchId}
+              className="h-9 rounded-lg border border-line-strong bg-surface px-2.5 text-sm text-ink focus:border-primary-600 focus:outline-none"
+            >
+              <option value="">All batches</option>
+              {batches.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+            <input
+              name="q"
+              defaultValue={sp.q ?? ''}
+              placeholder="Search batch, topic, or student..."
+              className="h-9 min-w-[200px] flex-1 rounded-lg border border-line-strong bg-surface px-3 text-sm text-ink focus:border-primary-600 focus:outline-none"
+            />
+            <Button type="submit" size="sm" variant="outline">
+              Apply
+            </Button>
+            {(batchId || q || filter !== 'all') && (
+              <Link href={buildUrl({ tab })} className={buttonVariants({ size: 'sm', variant: 'ghost' })}>
+                Clear
+              </Link>
+            )}
+          </form>
+        </CardContent>
+      </Card>
+
+      {/* TAB 1: Attendance & Notes */}
       {tab === 'attendance' && (
         <Card>
           <CardHeader>
-            <CardTitle>Attendance</CardTitle>
-            <CardDescription>Tick who came to each class of the last 7 days and save. Admin and parents see it.</CardDescription>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle>Mark Attendance &amp; Notes ({visiblePastForms.length})</CardTitle>
+              <div className="flex items-center gap-1.5 text-xs">
+                <Link
+                  href={buildUrl({ tab: 'attendance', batchId, q: sp.q, filter: 'all' })}
+                  className={buttonVariants({ size: 'sm', variant: filter === 'all' ? 'primary' : 'outline' })}
+                >
+                  All recent ({startedOrPast.length})
+                </Link>
+                <Link
+                  href={buildUrl({ tab: 'attendance', batchId, q: sp.q, filter: 'pending' })}
+                  className={buttonVariants({ size: 'sm', variant: filter === 'pending' ? 'primary' : 'outline' })}
+                >
+                  Needs attendance ({needsAttendance.length})
+                </Link>
+              </div>
+            </div>
           </CardHeader>
-          <CardContent>
-            {toMark.length === 0 ? (
-              <EmptyState icon={<CalendarIcon className="h-8 w-8" />} title="No classes in the last 7 days" />
+          <CardContent className="space-y-4 text-sm">
+            {visiblePastForms.length === 0 ? (
+              <p className="py-6 text-center text-sm text-ink-subtle">
+                {filter === 'pending'
+                  ? 'All started classes have attendance marked.'
+                  : 'No started or past classes in the last 30 days.'}
+              </p>
             ) : (
-              <ul className="flex flex-col divide-y divide-line">
-                {toMark.map((cls) => (
-                  <li key={cls.id} className="flex flex-col gap-2 py-3 text-sm">
-                    <span className="flex flex-wrap items-baseline gap-2">
-                      <span className="font-semibold text-ink">{formatIstDayLabel(cls.scheduledAt)}</span>
-                      <span className="tabular-nums text-ink-subtle">{formatIstTime(cls.scheduledAt)} IST</span>
-                      <span className="text-ink-muted">
-                        {cls.batch.name}
-                        {cls.topic && ` · ${cls.topic}`}
-                      </span>
-                    </span>
-                    <AttendanceForm classId={cls.id} students={cls.batch.students.map((m) => m.student)} marks={cls.attendance} />
-                    <ClassNoteForm classId={cls.id} note={cls.note} />
-                    {summaryOf.has(cls.id) ? <ClassSummary t={summaryOf.get(cls.id)!} /> : <PasteMeetNotes classId={cls.id} />}
-                  </li>
-                ))}
-              </ul>
+              visiblePastForms.map((c) => {
+                const attMap = new Map(c.attendance.map((a) => [a.studentId, a.status]));
+                const presentCount = c.attendance.filter((a) => isPresentStatus(a.status)).length;
+                const hasRecording = Boolean(c.driveRecordingUrl) || Boolean(c.recordingStagingKey);
+                const hasAi = c.transcript?.status === 'READY';
+
+                return (
+                  <div key={c.id} className="rounded-xl border border-line bg-surface p-4 shadow-xs">
+                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Link
+                          href={`/teacher/batches/${c.batch.id}`}
+                          className="font-semibold text-primary-600 hover:underline"
+                        >
+                          {c.batch.name}
+                        </Link>
+                        <span className="text-xs text-ink-muted">
+                          {formatIstDay(c.scheduledAt)} · {formatIstTime(c.scheduledAt)} IST
+                        </span>
+                        {c.topic && <Badge variant="neutral">{c.topic}</Badge>}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {hasAi && <Badge variant="info">AI Notes Ready</Badge>}
+                        {c.driveRecordingUrl ? (
+                          <Badge variant="success">Video Ready</Badge>
+                        ) : c.recordingStagingKey ? (
+                          <Badge variant="warning">Video Queued</Badge>
+                        ) : null}
+                        <Badge variant={c.attendance.length > 0 ? 'success' : 'warning'}>
+                          {c.attendance.length > 0
+                            ? `Attendance: ${presentCount}/${c.batch.students.length}`
+                            : 'Needs attendance'}
+                        </Badge>
+                      </div>
+                    </div>
+
+                    <form action={saveAttendanceAndNotes} className="space-y-3">
+                      <input type="hidden" name="classId" value={c.id} />
+
+                      {c.batch.students.length > 0 && (
+                        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                          {c.batch.students.map((s) => {
+                            const current = attMap.get(s.student.id) ?? 'PRESENT';
+                            return (
+                              <div
+                                key={s.student.id}
+                                className="flex items-center justify-between gap-2 rounded-lg border border-line bg-surface-muted/60 px-3 py-1.5 text-xs"
+                              >
+                                <span className="truncate font-medium text-ink">{s.student.name}</span>
+                                <select
+                                  name={`status_${s.student.id}`}
+                                  defaultValue={current}
+                                  className="h-7 rounded border border-line-strong bg-surface px-2 text-xs text-ink focus:border-primary-600 focus:outline-none"
+                                >
+                                  <option value="PRESENT">Present</option>
+                                  <option value="LATE">Late</option>
+                                  <option value="ABSENT">Absent</option>
+                                  <option value="EXCUSED">Excused</option>
+                                </select>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div className="grid gap-2.5 sm:grid-cols-3">
+                        <input
+                          name="covered"
+                          defaultValue={c.note?.covered ?? ''}
+                          placeholder="Topics covered"
+                          className={inputClass}
+                        />
+                        <input
+                          name="homework"
+                          defaultValue={c.note?.homework ?? ''}
+                          placeholder="Homework assigned"
+                          className={inputClass}
+                        />
+                        <input
+                          name="familyNote"
+                          defaultValue={c.note?.familyNote ?? ''}
+                          placeholder="Note for parents (optional)"
+                          className={inputClass}
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <Button type="submit" size="sm" variant="primary">
+                          Save Attendance &amp; Notes
+                        </Button>
+                        <Link
+                          href={`/teacher/batches/${c.batch.id}`}
+                          className="text-xs font-medium text-ink-subtle hover:text-primary-600 hover:underline"
+                        >
+                          Open batch workbench →
+                        </Link>
+                      </div>
+                    </form>
+
+                    {/* Collapsible Recording & AI Transcript section so the list stays clean */}
+                    <details className="mt-3 rounded-lg border border-line bg-surface-muted/40 px-3 py-2 text-xs">
+                      <summary className="flex cursor-pointer items-center justify-between font-medium text-ink">
+                        <span>
+                          Recording &amp; AI Transcript
+                          {hasRecording || hasAi ? ' (Available)' : ' (Upload video or .txt/.vtt)'}
+                        </span>
+                        <span className="text-[11px] text-ink-subtle">Expand</span>
+                      </summary>
+                      <div className="mt-3 space-y-3 border-t border-line pt-3">
+                        {c.driveRecordingUrl && (
+                          <RecordingPlayer
+                            url={c.driveRecordingUrl}
+                            title={`${c.batch.name} · ${formatIstDay(c.scheduledAt)}`}
+                            compact
+                          />
+                        )}
+
+                        <RecordingStagingUploader
+                          classId={c.id}
+                          hasStaged={Boolean(c.recordingStagingKey)}
+                          expiresAtIso={c.recordingStagingExpiresAt?.toISOString() ?? null}
+                        />
+
+                        <form action={generateTranscriptNotes} className="space-y-2 border-t border-line pt-3">
+                          <input type="hidden" name="classId" value={c.id} />
+                          <div className="font-medium text-ink">
+                            {hasAi ? 'Regenerate AI Notes (.txt / .vtt)' : 'Upload Transcript (.txt / .vtt) for AI Notes'}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="file"
+                              name="transcriptFile"
+                              accept=".txt,.vtt,text/plain,text/vtt"
+                              className="text-xs text-ink-muted file:mr-2 file:rounded file:border file:border-line file:bg-surface file:px-2 file:py-1 file:text-xs file:font-medium file:text-ink"
+                            />
+                            <span className="text-[11px] text-ink-subtle">or paste transcript below:</span>
+                          </div>
+                          <textarea
+                            name="transcriptText"
+                            rows={3}
+                            placeholder="Paste class transcript or Meet captions here..."
+                            className="w-full rounded-lg border border-line-strong bg-surface p-2 text-xs text-ink placeholder:text-ink-subtle focus:border-primary-600 focus:outline-none"
+                          />
+                          <Button type="submit" size="sm" variant="outline">
+                            Generate AI Notes
+                          </Button>
+                        </form>
+                      </div>
+                    </details>
+                  </div>
+                );
+              })
             )}
           </CardContent>
         </Card>
       )}
-      {tab === 'past' && (
+
+      {/* TAB 2: Upcoming Classes */}
+      {tab === 'upcoming' && (
         <Card>
           <CardHeader>
-            <CardTitle>All my past classes</CardTitle>
-            <CardDescription>The last 12 months. Search by batch, topic or student; click a column to sort.</CardDescription>
+            <CardTitle>Upcoming Classes ({upcoming.length})</CardTitle>
           </CardHeader>
           <CardContent>
-            <TableSearch
-              path={path}
-              params={searchParams}
-              placeholder="Search batch, topic or student"
-              keep={['tab']}
-            filters={[{ name: 'notes', label: 'Notes', options: [['written', 'Written'], ['missing', 'Missing']] }]}
-            />
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <SortHead label="Date" col="date" path={path} params={searchParams} view={view} />
-                  <SortHead label="Batch" col="batch" path={path} params={searchParams} view={view} />
-                  <TableHead>Topic</TableHead>
-                  <TableHead>Attendance</TableHead>
-                  <TableHead>Notes</TableHead>
-                  <TableHead>Recording</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {view.total === 0 && (
+            {upcoming.length === 0 ? (
+              <p className="py-6 text-center text-sm text-ink-subtle">No upcoming classes scheduled.</p>
+            ) : (
+              <Table>
+                <TableHeader>
                   <TableRow>
-                    <TableCell colSpan={6} className="py-8 text-center text-ink-subtle">
-                      No classes match.
-                    </TableCell>
+                    <TableHead>Date &amp; Time</TableHead>
+                    <TableHead>Batch</TableHead>
+                    <TableHead>Students</TableHead>
+                    <TableHead>Topic</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead sortable={false}>Join</TableHead>
                   </TableRow>
-                )}
-                {view.rows.map((c) => (
-                  <TableRow key={c.id}>
-                    <TableCell className="tabular-nums">
-                      {formatIstDayLabel(c.scheduledAt)}, {formatIstTime(c.scheduledAt)}
-                    </TableCell>
-                    <TableCell>
-                      <Link href={`/teacher/batches/${c.batch.id}`} className="font-medium text-ink hover:text-primary-600">
-                        {c.batch.name}
-                      </Link>
-                    </TableCell>
-                    <TableCell className="max-w-[14rem] truncate">{c.status === 'CANCELLED' ? 'Cancelled' : (c.topic ?? '—')}</TableCell>
-                    <TableCell className="tabular-nums">{c.attendance.length ? `${c.attendance.filter((a) => a.present).length}/${c.attendance.length} present` : 'Not marked'}</TableCell>
-                    <TableCell>{c.note ? 'Written' : <span className="text-warning">Missing</span>}</TableCell>
-                    <TableCell>{c.recording ? <RecordingChip status={c.recording.status} /> : '—'}</TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-            <TablePager path={path} params={searchParams} view={view} />
+                </TableHeader>
+                <TableBody>
+                  {upcoming.map((c) => (
+                    <TableRow key={c.id}>
+                      <TableCell data-sort-value={c.scheduledAt.getTime()}>
+                        <div className="font-medium text-ink">{formatIstDay(c.scheduledAt)}</div>
+                        <div className="text-xs text-ink-subtle">
+                          {formatIstTime(c.scheduledAt)} IST · {c.durationMinutes} min
+                        </div>
+                      </TableCell>
+                      <TableCell data-sort-value={c.batch.name}>
+                        <Link href={`/teacher/batches/${c.batch.id}`} className="font-medium text-primary-600 hover:underline">
+                          {c.batch.name}
+                        </Link>
+                      </TableCell>
+                      <TableCell data-sort-value={c.batch.students.map((s) => s.student.name).join(', ')}>
+                        {c.batch.students.map((s) => s.student.name).join(', ') || '—'}
+                      </TableCell>
+                      <TableCell data-sort-value={c.topic ?? ''}>
+                        {c.topic || <span className="text-ink-subtle">—</span>}
+                      </TableCell>
+                      <TableCell data-sort-value={c.status}>
+                        <ClassStatusBadge status={c.status} scheduledAt={c.scheduledAt} />
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Link
+                            href={`/teacher/classes/${c.id}/prep`}
+                            className={buttonVariants({
+                              size: 'sm',
+                              variant: c._count.materials > 0 ? 'secondary' : 'outline',
+                            })}
+                          >
+                            {c._count.materials > 0 ? `Prep (${c._count.materials})` : 'Prep'}
+                          </Link>
+                          <JoinMeetButton
+                            classId={c.id}
+                            scheduledAtIso={c.scheduledAt.toISOString()}
+                            durationMinutes={c.durationMinutes}
+                            hasJoinUrl={Boolean(c.joinUrl)}
+                            initialOpen={Boolean(c.joinUrl) && isJoinWindowOpen(c.scheduledAt, c.durationMinutes, now)}
+                          />
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
           </CardContent>
         </Card>
       )}
-      {tab === 'recordings' && (
-          <Card className="self-start">
-            <CardHeader>
-              <CardTitle>Recordings</CardTitle>
-              <CardDescription>Your earlier classes. Only you, the student and admin can watch them.</CardDescription>
-            </CardHeader>
-            <CardContent>
-              {past.length === 0 ? (
-                <EmptyState icon={<VideoIcon className="h-8 w-8" />} title="No recordings yet" />
-              ) : (
-                <ul className="flex flex-col divide-y divide-line">
-                  {past.map((r) => (
-                    <li key={r.id} className="flex flex-col gap-2 py-3 text-sm">
-                      <span className="flex flex-wrap items-center gap-2">
-                        <span className="font-medium text-ink">{formatIstDayLabel(r.scheduledAt)}</span>
-                        <span className="text-ink-subtle">{formatIstTime(r.scheduledAt)} IST</span>
-                        <span className="text-ink-muted">
-                          {r.class?.batch.name}
-                          {r.class?.topic && ` · ${r.class.topic}`}
-                        </span>
-                        <RecordingChip status={r.status} />
-                      </span>
-                      {r.class && (r.status === 'RECORDED' || r.status === 'LIVE') && <ClassPlayer classId={r.class.id} />}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </CardContent>
-          </Card>
-      )}
-      {tab === 'setup' && (
-        <div className="grid gap-6 lg:grid-cols-2">
-            {OBS_RECORDING && (
-            <Card className="self-start">
-              <CardHeader>
-                <CardTitle>My OBS setup</CardTitle>
-                <CardDescription>Do this once. OBS keeps your settings for every class.</CardDescription>
-              </CardHeader>
-              <CardContent>
-                <ObsSetup />
-              </CardContent>
-            </Card>
+
+      {/* TAB 3: Past 30 Days Summary */}
+      {tab === 'history' && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Past 30 Days Summary ({startedOrPast.length})</CardTitle>
+          </CardHeader>
+          <CardContent>
+            {startedOrPast.length === 0 ? (
+              <p className="py-6 text-center text-sm text-ink-subtle">No past classes in the last 30 days.</p>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Date &amp; Time</TableHead>
+                    <TableHead>Batch</TableHead>
+                    <TableHead>Topic</TableHead>
+                    <TableHead>Attendance</TableHead>
+                    <TableHead>AI / Recording</TableHead>
+                    <TableHead sortable={false}>Batch</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {startedOrPast.map((c) => {
+                    const present = c.attendance.filter((a) => isPresentStatus(a.status)).length;
+                    const total = c.batch.students.length;
+                    const hasAiOrRec =
+                      Boolean(c.driveRecordingUrl) || Boolean(c.geminiDocId) || c.transcript?.status === 'READY';
+                    return (
+                      <TableRow key={c.id}>
+                        <TableCell data-sort-value={c.scheduledAt.getTime()}>
+                          {formatIstDay(c.scheduledAt)} · {formatIstTime(c.scheduledAt)}
+                        </TableCell>
+                        <TableCell data-sort-value={c.batch.name}>
+                          <Link href={`/teacher/batches/${c.batch.id}`} className="font-medium text-primary-600 hover:underline">
+                            {c.batch.name}
+                          </Link>
+                        </TableCell>
+                        <TableCell data-sort-value={c.topic ?? c.note?.covered ?? ''}>
+                          {c.topic || c.note?.covered || <span className="text-ink-subtle">—</span>}
+                        </TableCell>
+                        <TableCell data-sort-value={c.attendance.length > 0 ? present : -1}>
+                          {c.attendance.length > 0 ? (
+                            <Badge variant="success">
+                              {present}/{total} present
+                            </Badge>
+                          ) : (
+                            <Badge variant="warning">Unmarked</Badge>
+                          )}
+                        </TableCell>
+                        <TableCell data-sort-value={hasAiOrRec ? 1 : 0}>
+                          {hasAiOrRec ? (
+                            <Badge variant="success">Available</Badge>
+                          ) : (
+                            <span className="text-xs text-ink-subtle">—</span>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          <Link
+                            href={`/teacher/batches/${c.batch.id}`}
+                            className={buttonVariants({ size: 'sm', variant: 'ghost' })}
+                          >
+                            Open →
+                          </Link>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
             )}
-            <Card className="self-start">
-              <CardHeader>
-                <CardTitle>Meet notes (AI class summary)</CardTitle>
-                <CardDescription>A Chrome extension records your voice during the class; after class, AI writes a short report here, under the class.</CardDescription>
-              </CardHeader>
-              <CardContent className="flex flex-col gap-3 text-sm">
-                <p className="text-ink">
-                  Easiest: in Meet, click <strong>Take notes</strong> (Gemini) when the class starts. Google emails you AI notes of the class
-                  afterwards. Or use the extension:
-                </p>
-                <ol className="list-decimal space-y-1 pl-5 text-ink-muted">
-                  <li>
-                    <a href="/almaed-meet-notes.zip" download className="font-medium text-primary-600">Download the extension</a> and unzip it.
-                  </li>
-                  <li>In Chrome open <span className="font-mono">chrome://extensions</span>, turn on Developer mode, press Load unpacked and pick the unzipped folder.</li>
-                  <li>Click the extension’s icon, paste your token below and press Save.</li>
-                  <li>Start each class from this page as usual. When you join, allow the microphone if asked; leave with Meet’s Leave call button so the last minutes are sent.</li>
-                </ol>
-                <label className="flex flex-col gap-1">
-                  <span className="text-xs text-ink-subtle">Your token (keep it private; changing your password turns it off)</span>
-                  <input readOnly value={meetNotesToken(teacherId, me?.passwordHash ?? null)} className="h-9 rounded border border-line bg-canvas px-2 font-mono text-xs text-ink" />
-                </label>
-                <p className="text-xs text-ink-subtle">Families must agree to classes being analysed by AI. Only your microphone is recorded, paused while you are muted, and the audio is deleted once the report is written.</p>
-              </CardContent>
-            </Card>
-        </div>
+          </CardContent>
+        </Card>
       )}
-
     </div>
-  );
-}
-
-function ClassSummary({ t }: { t: { analysis: unknown; analysedAt: Date | null } }) {
-  const a = t.analysis as Analysis | null;
-  if (!a) return <p className="text-xs text-ink-subtle">{t.analysedAt ? 'Not enough was said to summarise this class.' : 'Saved. The AI report appears here within the hour.'}</p>;
-  return (
-    <details className="rounded-md border border-line bg-canvas px-3 py-2">
-      <summary className="cursor-pointer text-sm font-medium text-primary-600">AI class report</summary>
-      <div className="mt-2 flex flex-col gap-2 text-sm text-ink">
-        <p>{a.summary}</p>
-        {a.topics.length > 0 && <p><span className="text-ink-subtle">Topics: </span>{a.topics.join(', ')}</p>}
-        {a.studentQuestions.length > 0 && (
-          <div>
-            <span className="text-ink-subtle">Student asked:</span>
-            <ul className="list-disc pl-5">{a.studentQuestions.map((q, i) => <li key={i}>{q}</li>)}</ul>
-          </div>
-        )}
-        <p><span className="text-ink-subtle">Homework: </span>{a.homework}</p>
-        <p><span className="text-ink-subtle">Student: </span>{a.engagement}</p>
-        {a.strengths?.length > 0 && (
-          <div>
-            <span className="text-ink-subtle">What went well:</span>
-            <ul className="list-disc pl-5">{a.strengths.map((x, i) => <li key={i}>{x}</li>)}</ul>
-          </div>
-        )}
-        {a.improve?.length > 0 && (
-          <div>
-            <span className="text-ink-subtle">To try next class:</span>
-            <ul className="list-disc pl-5">{a.improve.map((x, i) => <li key={i}>{x}</li>)}</ul>
-          </div>
-        )}
-        <p className="text-xs text-ink-subtle">
-          {a.teacherShare != null && `You spoke ${a.teacherShare}% of the words. `}Made by AI from your voice in class or Gemini notes; check before using it in notes.
-        </p>
-      </div>
-    </details>
   );
 }

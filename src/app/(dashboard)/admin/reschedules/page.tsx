@@ -1,71 +1,125 @@
-import { auth } from '@/lib/auth';
-import { scheduleRules } from '@/lib/reschedule-rules';
-import { saveScheduleRules } from '@/lib/reschedule-actions';
-import { Input, SubmitButton } from '@/components/form';
+import { revalidatePath } from 'next/cache';
+import { requireRole } from '@/modules/identity/guards';
+import { prisma } from '@/modules/platform/prisma';
+import { rescheduleClass } from '@/modules/scheduling/classes';
+import { formatIstDay, formatIstTime } from '@/shared/ist';
 import { PageHeader } from '@/components/ui/page-header';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { RescheduleApprovals, RescheduleNotice } from '@/components/reschedule';
-import { ExtraClassApprovals } from '@/components/extra-class';
+import { Card, CardContent } from '@/components/ui/card';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 
-// Every pending request to move a class: admin approves them all, whoever asked (the bell in the top bar counts them).
-export default async function AdminReschedulesPage({ searchParams }: { searchParams: { reschedule?: string } }) {
-  const [session, rules] = await Promise.all([auth(), scheduleRules()]);
+export default async function AdminReschedulesPage() {
+  const requests = await prisma.rescheduleRequest.findMany({
+    include: {
+      requestedBy: { select: { name: true, role: true } },
+      class: {
+        select: {
+          id: true,
+          scheduledAt: true,
+          batch: { select: { name: true } },
+          teacher: { select: { name: true } },
+        },
+      },
+    },
+    orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
+    take: 40,
+  });
+
+  async function decideRequest(formData: FormData) {
+    'use server';
+    const actor = await requireRole('ADMIN');
+    const id = String(formData.get('id') ?? '');
+    const approve = formData.get('approve') === 'true';
+    if (!id) return;
+
+    const req = await prisma.rescheduleRequest.findUnique({ where: { id } });
+    if (!req || req.status !== 'PENDING') return;
+
+    if (approve) {
+      await rescheduleClass({ classId: req.classId, newAt: req.newAt, actorId: actor.id });
+    }
+
+    await prisma.rescheduleRequest.update({
+      where: { id },
+      data: {
+        status: approve ? 'APPROVED' : 'DECLINED',
+        decidedById: actor.id,
+        decidedAt: new Date(),
+      },
+    });
+    revalidatePath('/admin/reschedules');
+    revalidatePath('/admin');
+    revalidatePath('/admin/calendar');
+    revalidatePath('/teacher/calendar');
+    revalidatePath('/student/calendar');
+    revalidatePath('/guardian/calendar');
+  }
+
   return (
-    <div className="flex flex-col gap-6">
-      <PageHeader
-        title="Reschedule requests"
-        description="Students and teachers ask to move a class, and you approve or decline each one. Times in IST."
-      />
-      <RescheduleNotice message={searchParams.reschedule} />
+    <div className="space-y-6">
+      <PageHeader title="Reschedule Requests" description="Approve or decline class move requests." />
+
       <Card>
-        <CardHeader>
-          <CardTitle>Waiting for approval</CardTitle>
-          <CardDescription>The new time is checked again on approval, against the teacher’s other classes.</CardDescription>
-        </CardHeader>
         <CardContent>
-          <RescheduleApprovals where={{}} viewer={{ role: 'ADMIN', id: session!.user.id }} empty="No requests waiting." />
-        </CardContent>
-      </Card>
-      <ExtraClassApprovals />
-      <Card>
-        <CardHeader>
-          <CardTitle>Rules for moving and cancelling</CardTitle>
-          <CardDescription>For requests from students and teachers. You can always move or cancel any class yourself.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form action={saveScheduleRules} className="flex flex-col gap-4 text-sm">
-            <div className="flex flex-wrap gap-4">
-              <label className="flex flex-col gap-1">
-                Notice to move or cancel (hours)
-                <Input name="noticeHours" type="number" min={0} max={72} required defaultValue={rules.noticeHours} className="w-28" />
-              </label>
-              <label className="flex flex-col gap-1">
-                Move up to (days ahead)
-                <Input name="daysAhead" type="number" min={7} max={365} required defaultValue={rules.daysAhead} className="w-28" />
-              </label>
-              <label className="flex flex-col gap-1">
-                Tell me a class hasn&rsquo;t started after (minutes, 0 = off)
-                <Input name="lateAlertMinutes" type="number" min={0} max={25} required defaultValue={rules.lateAlertMinutes} className="w-28" />
-              </label>
-            </div>
-            <label className="flex items-start gap-2">
-              <input type="checkbox" name="studentCancel" defaultChecked={rules.studentCancel} className="mt-1" />
-              <span>
-                Students can cancel their own one-to-one classes
-                <span className="block text-xs text-ink-subtle">Off: only you cancel classes.</span>
-              </span>
-            </label>
-            <label className="flex items-start gap-2">
-              <input type="checkbox" name="lateCancelCharge" defaultChecked={rules.lateCancelCharge} className="mt-1" />
-              <span>
-                Allow late cancellation, using one class credit
-                <span className="block text-xs text-ink-subtle">Inside the notice, a student can still cancel; one credit comes off their prepaid pack.</span>
-              </span>
-            </label>
-            <div>
-              <SubmitButton>Save rules</SubmitButton>
-            </div>
-          </form>
+          {requests.length === 0 ? (
+            <p className="py-6 text-center text-sm text-ink-subtle">No reschedule requests.</p>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Batch &amp; Teacher</TableHead>
+                  <TableHead>Requested By</TableHead>
+                  <TableHead>Current Time</TableHead>
+                  <TableHead>Requested Time</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Action</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {requests.map((r) => (
+                  <TableRow key={r.id}>
+                    <TableCell>
+                      <div className="font-medium text-ink">{r.class.batch.name}</div>
+                      <div className="text-xs text-ink-subtle">{r.class.teacher.name}</div>
+                    </TableCell>
+                    <TableCell>
+                      {r.requestedBy.name} <span className="text-xs text-ink-subtle">({r.requestedBy.role})</span>
+                    </TableCell>
+                    <TableCell>
+                      {formatIstDay(r.class.scheduledAt)} · {formatIstTime(r.class.scheduledAt)}
+                    </TableCell>
+                    <TableCell className="font-medium text-primary-600">
+                      {formatIstDay(r.newAt)} · {formatIstTime(r.newAt)}
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant={r.status === 'APPROVED' ? 'success' : r.status === 'DECLINED' ? 'danger' : 'warning'}>
+                        {r.status}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
+                      {r.status === 'PENDING' ? (
+                        <div className="flex gap-1.5">
+                          <form action={decideRequest}>
+                            <input type="hidden" name="id" value={r.id} />
+                            <input type="hidden" name="approve" value="true" />
+                            <Button type="submit" size="sm">Approve</Button>
+                          </form>
+                          <form action={decideRequest}>
+                            <input type="hidden" name="id" value={r.id} />
+                            <input type="hidden" name="approve" value="false" />
+                            <Button type="submit" variant="danger" size="sm">Decline</Button>
+                          </form>
+                        </div>
+                      ) : (
+                        <span className="text-xs text-ink-subtle">—</span>
+                      )}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
         </CardContent>
       </Card>
     </div>
