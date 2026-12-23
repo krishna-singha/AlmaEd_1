@@ -13,7 +13,7 @@ function useLines<T>(id: GameId, round: Round) {
   return roundLinesIn(id, round, useContext(LangCtx)) as unknown as T;
 }
 import { clipProgress, playClip, sayOnDevice, type Playing } from './device-voice';
-import { breakIntro, gameDone, gameText, roundLinesIn, GAMES, compareAnswer, compareLines, halfAnswer, halfLines, roundLines, twinOf, twinsLines, wholeLines, wholeMissing, jumpLines, jumpTicks, pizzaLines, shareLines, sharePieces, type Game, type GameId, type Round } from '@/lib/fraction-games';
+import { breakIntro, gameDone, gameText, roundLinesIn, GAMES, compareAnswer, halfAnswer, twinOf, wholeMissing, jumpTicks, sharePieces, type compareLines, type halfLines, type twinsLines, type wholeLines, type jumpLines, type pizzaLines, type shareLines, type Game, type GameId, type Round } from '@/lib/fraction-games';
 
 // Almo's fraction games for the student AI class: Pizza Party (equal parts), Chocolate Share (a
 // fraction of a collection) and Ant Jump (the number line). Almo says each step (the class's

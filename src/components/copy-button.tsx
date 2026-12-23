@@ -1,18 +1,20 @@
 'use client';
 
 import { useState } from 'react';
-import { buttonVariants } from '@/components/ui/button';
+import { Button } from '@/components/ui/button';
 
-// Copies a short value (a UPI ID) to the clipboard, for pasting into a UPI app.
-export function CopyButton({ value }: { value: string }) {
+export function CopyButton({ text, label = 'Copy link' }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false);
+
+  async function handleCopy() {
+    await navigator.clipboard.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  }
+
   return (
-    <button
-      type="button"
-      onClick={() => navigator.clipboard?.writeText(value).then(() => setCopied(true), () => setCopied(false))}
-      className={buttonVariants({ variant: 'secondary', size: 'sm' })}
-    >
-      {copied ? 'Copied' : 'Copy'}
-    </button>
+    <Button type="button" variant="secondary" size="sm" onClick={handleCopy}>
+      {copied ? 'Copied!' : label}
+    </Button>
   );
 }

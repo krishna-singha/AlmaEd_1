@@ -87,7 +87,7 @@ export function FractionCheck({
                   {kind === 'pre'
                     ? w.thanks
                     : before !== undefined && score !== null
-                      ? (score > before ? w.went : w.had).replace('{a}', String(before)).replace('{b}', String(score))
+                      ? ((score > before ? w.went : w.had) ?? '').replace('{a}', String(before)).replace('{b}', String(score))
                       : w.done}
                 </p>
                 <button type="button" onClick={() => onDone(score ?? null)} className="min-h-[48px] rounded-xl bg-primary-600 px-6 font-semibold text-white">

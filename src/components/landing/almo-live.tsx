@@ -5,7 +5,7 @@ import { cn } from '@/components/ui/cn';
 import { Almo, AlmoBadge, type AlmoMood } from './almo';
 
 /** Where the pointer is relative to an element, each axis -1..1: for eyes that follow the cursor. */
-export function useLook(ref: RefObject<HTMLElement>) {
+export function useLook(ref: RefObject<HTMLElement | null>) {
   const [look, setLook] = useState<{ x: number; y: number }>();
   useEffect(() => {
     let frame = 0;

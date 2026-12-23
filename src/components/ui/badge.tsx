@@ -1,6 +1,7 @@
+'use client';
+
 import type { HTMLAttributes } from 'react';
 import { cn } from './cn';
-import { classEnded } from '@/lib/class-status';
 
 export type BadgeVariant = 'success' | 'warning' | 'danger' | 'neutral' | 'info';
 
@@ -27,19 +28,26 @@ export function Badge({ variant = 'neutral', className, ...props }: BadgeProps) 
   );
 }
 
-export function ClassStatusBadge({ status, scheduledAt }: { status: string; scheduledAt: Date }) {
-  if (status === 'CANCELLED') return <Badge variant="danger">Cancelled</Badge>;
-  if (classEnded({ status, scheduledAt })) return <Badge variant="neutral">Ended</Badge>;
+export function ClassStatusBadge({
+  status,
+  scheduledAt,
+  durationMinutes = 60,
+  now,
+}: {
+  status: string;
+  scheduledAt: Date;
+  durationMinutes?: number;
+  now?: Date;
+}) {
+  if (status === 'CANCELLED' || status === 'REMOVED') return <Badge variant="danger">Cancelled</Badge>;
+  const current = now ?? new Date();
+  if (status === 'COMPLETED' || scheduledAt.getTime() + durationMinutes * 60_000 <= current.getTime()) {
+    return <Badge variant="neutral">Ended</Badge>;
+  }
   return <Badge variant="success">Scheduled</Badge>;
 }
 
 export function PaymentStatusBadge({ status }: { status: string }) {
   if (status === 'PAID') return <Badge variant="success">Received</Badge>;
   return <Badge variant="warning">Pending</Badge>;
-}
-
-export function ResourceTypeBadge({ type }: { type: string }) {
-  if (type === 'ASSIGNMENT') return <Badge variant="info">Assignment</Badge>;
-  if (type === 'TEST') return <Badge variant="danger">Test</Badge>;
-  return <Badge variant="neutral">Note</Badge>;
 }

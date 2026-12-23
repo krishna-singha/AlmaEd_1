@@ -6,9 +6,9 @@ export type ButtonSize = 'sm' | 'md' | 'lg';
 
 const variantClasses: Record<ButtonVariant, string> = {
   primary: 'bg-primary-600 text-white hover:bg-primary-700 active:bg-primary-800',
-  secondary:
-    'border border-line-strong bg-surface text-ink hover:bg-surface-muted active:bg-line',
-  outline: 'border border-line-strong bg-surface text-ink-muted hover:bg-surface-muted hover:text-ink active:bg-line',
+  secondary: 'border border-line-strong bg-surface text-ink hover:bg-surface-muted active:bg-line',
+  outline:
+    'border border-line-strong bg-surface text-ink-muted hover:bg-surface-muted hover:text-ink active:bg-line',
   ghost: 'text-ink-muted hover:bg-surface-muted hover:text-ink active:bg-line',
   danger: 'text-danger hover:bg-danger-soft active:bg-danger-line/60',
 };
@@ -29,7 +29,7 @@ export function buttonVariants({
   className?: string;
 } = {}) {
   return cn(
-    'inline-flex items-center justify-center whitespace-nowrap rounded-md font-medium transition-[color,background-color,border-color,transform] duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-600 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-60 aria-disabled:opacity-60',
+    'inline-flex items-center justify-center whitespace-nowrap rounded-md font-medium transition-[color,background-color,border-color,transform] duration-150 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-600 focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-60',
     variantClasses[variant],
     sizeClasses[size],
     className,
