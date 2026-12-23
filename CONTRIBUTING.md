@@ -1,42 +1,46 @@
 # Contributing
 
-Private-team project. This doc covers environment setup and conventions — no public PR process yet.
+Private-team project. This doc covers local setup, verification, and git conventions.
 
 ## Setup
 
 ```bash
 npm install
-cp .env.example .env.local
+cp .env.example .env
 ```
 
-Fill in `.env.local` with real values — never edit `.env.example` with real secrets, it's committed to git. You'll need a Supabase project (free tier is fine) for the database and file storage — see `README.md`'s "Environment variables" section for which keys come from where.
-
-Before running anything that uploads a file, create a public Storage bucket named `resources` in your Supabase project — nothing in code creates it for you.
+Fill in `.env` with real values — never commit `.env` or put real secrets in `.env.example`.
 
 ```bash
-npm run db:push     # sync Prisma schema to your Supabase DB
-npm run db:seed      # creates the first admin account (SEED_ADMIN_EMAIL/PASSWORD from .env.local)
-npm run dev
+npm run db:generate  # generate Prisma Client
+npm run db:push      # sync Prisma schema to PostgreSQL / Supabase
+npm run db:seed      # create the initial admin account
+npm run dev          # start Next.js dev server
 ```
 
-## Before opening a PR
+To run background jobs locally (deliveries, outbox sweep, R2 → YouTube publishing, Gemini notes):
+
+```bash
+npx inngest-cli@latest dev
+```
+
+## Before Opening a PR
+
+Run all four checks and confirm zero errors:
 
 ```bash
 npm run typecheck
 npm run lint
+npm test
 npm run build
 ```
 
-There's no test suite yet. There's no pre-commit hook (no husky/lint-staged) — run the checks above manually.
+## Commits & Branches
 
-## Commits
-
-Use [Conventional Commits](https://www.conventionalcommits.org/) style (`feat:`, `fix:`, `refactor:`, `docs:`, etc.) — not currently enforced by a hook, just a convention worth keeping so history stays useful.
-
-## Branches
-
-No enforced convention yet. Suggested: `<type>/<short-description>`, e.g. `feat/batch-scheduling-ui`, `fix/payment-status-toggle`.
+- **Commits:** Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `refactor:`, `docs:`, `chore:`).
+- **Branches:** `<type>/<short-description>`, e.g. `feat/student-playlist`, `fix/queue-redirect`.
 
 ## Docs
 
-If you introduce or rename a domain concept (a new entity, a renamed relationship), that's an `ARCHITECTURE.md` update, not just a code comment — the "Domain glossary" section exists specifically to keep names from colliding again (see the Assignment/Resource rename story there). When you touch a folder, check whether its `NOTES.md` (if it has one) still matches reality. When you change something non-obvious, add a short entry to `LESSONS.md`. Update `HANDOFF.md` when a feature's status changes (started/in-progress/done).
+- Update `AGENTS.md` when adding new modules, commands, or operational rules (preserve the `<!-- BEGIN:nextjs-agent-rules -->` and `<!-- BEGIN:nextjs-agent-upgrade -->` blocks).
+- Update `ARCHITECTURE.md` when introducing or renaming core domain models or workflows.

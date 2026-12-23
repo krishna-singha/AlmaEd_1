@@ -1,11 +1,12 @@
 import type { Config } from 'tailwindcss';
 
-// Colours come from the CSS variables in src/app/globals.css (the single source of truth).
 const v = (name: string) => `rgb(var(--${name}) / <alpha-value>)`;
-const scale = (name: string, steps: number[]) => Object.fromEntries(steps.map((s) => [s, v(`${name}-${s}`)]));
+const scale = (name: string, steps: number[]) =>
+  Object.fromEntries(steps.map((s) => [s, v(`${name}-${s}`)]));
 
 const config: Config = {
-  content: ['./src/**/*.{js,ts,jsx,tsx,mdx}'],
+  darkMode: ['selector', '[data-theme="dark"]'],
+  content: ['./src/**/*.{ts,tsx}'],
   theme: {
     extend: {
       fontFamily: {
@@ -23,7 +24,6 @@ const config: Config = {
         danger: { DEFAULT: v('danger'), soft: v('danger-soft'), line: v('danger-line') },
         info: { DEFAULT: v('info'), soft: v('info-soft'), line: v('info-line') },
       },
-      // sm: badges/chips · md: buttons/inputs · lg/xl: cards, tables, dialogs · full: avatars
       borderRadius: {
         sm: '6px',
         DEFAULT: '6px',
@@ -32,7 +32,6 @@ const config: Config = {
         xl: '12px',
         '2xl': '16px',
       },
-      // xs: inputs · sm: cards at rest · md: hover/raised · lg: drawers, dialogs
       boxShadow: {
         xs: '0 1px 2px 0 rgb(15 23 42 / 0.05)',
         sm: '0 1px 2px 0 rgb(0 0 0 / 0.03), 0 4px 24px 0 rgb(0 0 0 / 0.04)',
