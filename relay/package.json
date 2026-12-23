@@ -1,18 +1,19 @@
 {
-  "name": "whatsapp-relay-crm",
-  "version": "1.0.0",
-  "description": "WhatsApp relay CRM for a tutoring brokerage (gowa + Express)",
-  "main": "src/server.js",
+  "name": "almaed-relay",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
   "scripts": {
-    "test": "node --test",
-    "start": "node src/server.js",
-    "gowa": "sh scripts/gowa.sh"
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
   },
-  "type": "commonjs",
   "dependencies": {
-    "dotenv": "^17.4.2",
-    "express": "^5.2.1",
-    "pg": "^8.23.0"
+    "zod": "^3.25.76"
   },
-  "private": true
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.23.13",
+    "typescript": "^5.9.3"
+  }
 }

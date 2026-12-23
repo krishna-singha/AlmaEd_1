@@ -1,27 +1,32 @@
 services:
   gowa:
-    # v9.x is multi-device (v8+). Pinned so an upstream API change can't silently break the relay.
     image: aldinokemal2104/go-whatsapp-web-multidevice:v10.3.0
     restart: unless-stopped
     ports:
-      # Bound to loopback: gowa's API must never be reachable from the internet, only from the app.
-      - "127.0.0.1:3002:3000" # host 3002 (3000/3001 taken locally) -> container 3000
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      # Bound to loopback so GoWa is only reachable locally on the host/VM.
+      # Host port 3002 avoids colliding with Next.js on 3000.
+      - "127.0.0.1:3002:3000"
     volumes:
-      - gowa_storages:/app/storages # WhatsApp sessions for both paired devices
-      - gowa_statics:/app/statics # downloaded media + QR codes
-    # ${...} values come from ./.env (same file the Express app reads)
+      - gowa_storages:/app/storages
+      - gowa_statics:/app/statics
     command:
       - rest
-      - --port=3000 # container-internal port; host port is set in "ports" above
+      - --port=3000
       - --os=Chrome
       - --basic-auth=${GOWA_BASIC_AUTH}
-      - --webhook=http://host.docker.internal:${PORT:-8080}/webhook
-      - --webhook-secret=${WEBHOOK_SECRET}
+      - --webhook=http://relay:${RELAY_WEBHOOK_PORT:-3005}/webhook
       - --webhook-events=message
-      - --webhook-ignore-jids=@g.us
-      - --auto-download-media=true
+
+  relay:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      - gowa
+    env_file:
+      - .env
+    environment:
+      # Inside Docker Compose, talk directly to the gowa service over the internal network
+      GOWA_BASE_URL: http://gowa:3000
 
 volumes:
   gowa_storages:
