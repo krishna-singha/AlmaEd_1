@@ -23,6 +23,7 @@ import {
   type LeaveRange,
   type StudentScheduleInfo,
 } from '@/app/(dashboard)/admin/batches/[id]/availability-slots';
+import { JOIN_OPEN_MINUTES_BEFORE } from '@/modules/meetings/join-window';
 
 type CalendarView = 'day' | 'week' | 'month' | 'agenda';
 
@@ -94,22 +95,6 @@ function startOfMonthGrid(date: Date): Date {
   return startOfWeek(new Date(date.getFullYear(), date.getMonth(), 1));
 }
 
-function toUtcCompact(iso: string, addMinutes = 0): string {
-  const d = new Date(new Date(iso).getTime() + addMinutes * 60_000);
-  return d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
-}
-
-function googleCalendarTemplateUrl(ev: CalendarClassItem): string {
-  const params = new URLSearchParams({
-    action: 'TEMPLATE',
-    text: `${ev.batchName}${ev.topic ? ` — ${ev.topic}` : ''}`,
-    dates: `${toUtcCompact(ev.scheduledAtIso)}/${toUtcCompact(ev.scheduledAtIso, ev.durationMinutes)}`,
-    details: `Teacher: ${ev.teacherName}${ev.joinUrl ? `\nJoin Meet: ${ev.joinUrl}` : ''}`,
-    location: ev.joinUrl ?? 'Online (Google Meet)',
-  });
-  return `https://calendar.google.com/calendar/render?${params.toString()}`;
-}
-
 function isTestClass(kind?: string, topic?: string | null): boolean {
   return kind === 'TEST' || /\b(test|quiz|exam|assessment|mock)\b/i.test(topic ?? '');
 }
@@ -134,10 +119,40 @@ function batchHref(role: Role, batchId: string): string {
   return '/guardian';
 }
 
+interface DisplayCalendarEvent extends CalendarClassItem {
+  displayKey?: string;
+  movedFrom?: boolean;
+  sourceEvent?: CalendarClassItem;
+}
+
 interface PositionedEvent extends TimedSpan {
-  event: CalendarClassItem;
+  event: DisplayCalendarEvent;
   startLabel: string;
 }
+
+interface OverlapCluster<T extends TimedSpan> {
+  startMin: number;
+  endMin: number;
+  items: T[];
+}
+
+function groupOverlappingSpans<T extends TimedSpan>(spans: T[]): OverlapCluster<T>[] {
+  if (spans.length === 0) return [];
+  const sorted = [...spans].sort((a, b) => a.startMin - b.startMin || b.endMin - a.endMin);
+  const clusters: OverlapCluster<T>[] = [];
+  for (const item of sorted) {
+    const last = clusters[clusters.length - 1];
+    if (!last || item.startMin >= last.endMin) {
+      clusters.push({ startMin: item.startMin, endMin: item.endMin, items: [item] });
+    } else {
+      last.items.push(item);
+      last.endMin = Math.max(last.endMin, item.endMin);
+    }
+  }
+  return clusters;
+}
+
+const MAX_DAY_LANES = 3;
 
 export function ScheduleCalendar({
   role,
@@ -153,6 +168,13 @@ export function ScheduleCalendar({
   const [view, setView] = useState<CalendarView>('week');
   const [cursor, setCursor] = useState<Date>(() => new Date());
   const [selectedEvent, setSelectedEvent] = useState<CalendarClassItem | null>(null);
+  const [clusterModal, setClusterModal] = useState<{
+    dateLabel: string;
+    timeLabel: string;
+    items: DisplayCalendarEvent[];
+  } | null>(null);
+  const [rescheduleDate, setRescheduleDate] = useState<string>('');
+  const [rescheduleTime, setRescheduleTime] = useState<string>('');
   const [createSlot, setCreateSlot] = useState<{ date: string; time: string } | null>(null);
   const [modalBatchId, setModalBatchId] = useState<string>(() => batches[0]?.id ?? '');
   const [modalDate, setModalDate] = useState<string>('');
@@ -185,6 +207,46 @@ export function ScheduleCalendar({
 
   const todayYmd = useMemo(() => ymdInTz(nowDate ?? new Date(), timeZone), [nowDate, timeZone]);
   const nowHm = useMemo(() => (nowDate ? hmInTz(nowDate, timeZone) : null), [nowDate, timeZone]);
+
+  function isPastEvent(ev: CalendarClassItem): boolean {
+    return new Date(ev.scheduledAtIso).getTime() <= (nowDate ?? new Date()).getTime();
+  }
+
+  useEffect(() => {
+    if (!selectedEvent) return;
+    const evDate = ymdInTz(new Date(selectedEvent.scheduledAtIso), timeZone);
+    const evTime = minuteToHm(hmInTz(new Date(selectedEvent.scheduledAtIso), timeZone).totalMin);
+    setRescheduleDate(evDate < todayYmd ? todayYmd : evDate);
+    setRescheduleTime(evTime);
+  }, [selectedEvent, timeZone, todayYmd]);
+
+  const rescheduleBatch = useMemo(
+    () => (selectedEvent ? batches.find((b) => b.id === selectedEvent.batchId) ?? null : null),
+    [selectedEvent, batches],
+  );
+
+  const rescheduleDayInfo = useMemo(() => {
+    if (!selectedEvent || !rescheduleBatch || !rescheduleBatch.availability || !rescheduleDate) {
+      return null;
+    }
+    return getDayAvailabilityInfo({
+      date: rescheduleDate,
+      durationMinutes: selectedEvent.durationMinutes || rescheduleBatch.durationMinutes || 60,
+      availability: rescheduleBatch.availability,
+      leaves: rescheduleBatch.leaves ?? [],
+      holidays: holidays.map((h) => ({ date: h.date, name: h.name })),
+      bookedSlots: rescheduleBatch.bookedSlots ?? [],
+      studentSchedules: rescheduleBatch.studentSchedules ?? [],
+      excludeClassId: selectedEvent.id,
+    });
+  }, [selectedEvent, rescheduleBatch, rescheduleDate, holidays]);
+
+  const effectiveRescheduleTime = useMemo(() => {
+    if (!rescheduleDayInfo) return rescheduleTime;
+    const open = rescheduleDayInfo.slots.filter((s) => !s.booked);
+    if (open.some((s) => s.hm === rescheduleTime)) return rescheduleTime;
+    return open[0]?.hm ?? '';
+  }, [rescheduleDayInfo, rescheduleTime]);
 
   const filteredEvents = useMemo(() => {
     const q = searchFilter.trim().toLowerCase();
@@ -220,12 +282,26 @@ export function ScheduleCalendar({
   }, [filteredEvents, timeZone, todayYmd]);
 
   const eventsByDay = useMemo(() => {
-    const map = new Map<string, CalendarClassItem[]>();
+    const map = new Map<string, DisplayCalendarEvent[]>();
     for (const ev of filteredEvents) {
       const key = ymdInTz(new Date(ev.scheduledAtIso), timeZone);
       const arr = map.get(key) ?? [];
-      arr.push(ev);
+      arr.push({ ...ev, displayKey: ev.id });
       map.set(key, arr);
+
+      for (const oldIso of ev.rescheduleHistory ?? []) {
+        const oldKey = ymdInTz(new Date(oldIso), timeZone);
+        const oldArr = map.get(oldKey) ?? [];
+        oldArr.push({
+          ...ev,
+          displayKey: `${ev.id}:old:${oldIso}`,
+          scheduledAtIso: oldIso,
+          status: 'CANCELLED',
+          movedFrom: true,
+          sourceEvent: ev,
+        });
+        map.set(oldKey, oldArr);
+      }
     }
     return map;
   }, [filteredEvents, timeZone]);
@@ -401,12 +477,14 @@ export function ScheduleCalendar({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <input
-            value={searchFilter}
-            onChange={(e) => setSearchFilter(e.target.value)}
-            placeholder="Filter classes…"
-            className="h-8 w-40 rounded-md border border-line bg-surface px-2.5 text-xs text-ink placeholder:text-ink-subtle focus:border-primary-600 focus:outline-none sm:w-44"
-          />
+          {(role === 'ADMIN' || role === 'TEACHER') && (
+            <input
+              value={searchFilter}
+              onChange={(e) => setSearchFilter(e.target.value)}
+              placeholder="Filter batches…"
+              className="h-8 w-40 rounded-md border border-line bg-surface px-2.5 text-xs text-ink placeholder:text-ink-subtle focus:border-primary-600 focus:outline-none sm:w-44"
+            />
+          )}
           <div className="hidden items-center gap-2 text-[11px] text-ink-muted xl:flex">
             <span className="inline-flex items-center gap-1">
               <span className="h-2 w-2 rounded-full bg-primary-600" /> Scheduled
@@ -609,14 +687,14 @@ export function ScheduleCalendar({
                     const spans: PositionedEvent[] = dayEvents.map((ev) => {
                       const hm = hmInTz(new Date(ev.scheduledAtIso), timeZone);
                       return {
-                        id: ev.id,
+                        id: ev.displayKey ?? ev.id,
                         startMin: hm.totalMin,
                         endMin: Math.min(24 * 60, hm.totalMin + Math.max(20, ev.durationMinutes)),
                         event: ev,
                         startLabel: hm.label,
                       };
                     });
-                    const placed = computeOverlapLanes(spans);
+                    const clusters = groupOverlappingSpans(spans);
 
                     return (
                       <div
@@ -645,6 +723,7 @@ export function ScheduleCalendar({
                           draggingRef.current = null;
                           setDragPreview(null);
                           if (!active || !canAdminEdit || !onReschedule) return;
+                          if (ymd < todayYmd || isPastEvent(active.event)) return;
                           const rect = e.currentTarget.getBoundingClientRect();
                           const offsetPx = e.clientY - rect.top;
                           const snapped = snapQuarterMinute(offsetPx / PX_PER_MIN - active.grabOffsetMin);
@@ -691,58 +770,187 @@ export function ScheduleCalendar({
                           </div>
                         )}
 
-                        {/* Positioned Event Blocks */}
-                        {placed.map(({ item, col, cols }) => {
-                          const ev = item.event;
-                          const topPx = item.startMin * PX_PER_MIN;
-                          const heightPx = Math.max(22, (item.endMin - item.startMin) * PX_PER_MIN);
-                          const widthPct = 100 / cols;
-                          const leftPct = col * widthPct;
-                          const canDrag = canAdminEdit && Boolean(onReschedule) && ev.status === 'SCHEDULED';
+                        {/* Positioned Event Blocks (grouped cleanly when overlapping) */}
+                        {clusters.map((cluster) => {
+                          const clusterKey = cluster.items.map((it) => it.id).join('|');
+                          const clusterTopPx = cluster.startMin * PX_PER_MIN;
+                          const clusterHeightPx = Math.max(28, (cluster.endMin - cluster.startMin) * PX_PER_MIN);
+                          const activeCount = cluster.items.filter((it) => !it.event.movedFrom && it.event.status !== 'CANCELLED').length;
+                          const totalCount = cluster.items.length;
+                          const firstLabel = cluster.items[0]?.startLabel ?? '';
+                          const lastLabel = cluster.items[cluster.items.length - 1]?.startLabel ?? '';
+                          const timeRangeLabel =
+                            firstLabel === lastLabel ? firstLabel : `${firstLabel} – ${lastLabel}`;
+
+                          // Helper to render one full event button
+                          const renderEventCard = (
+                            item: PositionedEvent,
+                            leftStyle: string,
+                            widthStyle: string,
+                          ) => {
+                            const ev = item.event;
+                            const topPx = item.startMin * PX_PER_MIN;
+                            const heightPx = Math.max(22, (item.endMin - item.startMin) * PX_PER_MIN);
+                            const canDrag =
+                              canAdminEdit &&
+                              Boolean(onReschedule) &&
+                              !ev.movedFrom &&
+                              ev.status === 'SCHEDULED' &&
+                              !isPastEvent(ev);
+
+                            return (
+                              <button
+                                key={ev.displayKey ?? ev.id}
+                                type="button"
+                                draggable={canDrag}
+                                onDragStart={(e) => {
+                                  if (!canDrag) return;
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  draggingRef.current = {
+                                    event: ev.sourceEvent ?? ev,
+                                    grabOffsetMin: Math.max(0, (e.clientY - rect.top) / PX_PER_MIN),
+                                  };
+                                }}
+                                onDragEnd={() => {
+                                  draggingRef.current = null;
+                                  setDragPreview(null);
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedEvent(ev.sourceEvent ?? ev);
+                                }}
+                                style={{
+                                  top: `${topPx}px`,
+                                  height: `${heightPx}px`,
+                                  left: leftStyle,
+                                  width: widthStyle,
+                                }}
+                                className={`absolute z-10 overflow-hidden rounded-md border px-1.5 py-0.5 text-left text-[11px] shadow-xs transition-opacity hover:opacity-90 ${eventPillClass(ev.status, ev.kind, ev.topic)} ${
+                                  canDrag ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+                                }`}
+                                title={`${ev.movedFrom ? 'Moved from · ' : ''}${item.startLabel} · ${ev.batchName} (${ev.teacherName})`}
+                              >
+                                <div className="truncate font-semibold leading-tight">
+                                  {ev.movedFrom
+                                    ? 'Moved · '
+                                    : ev.status === 'CANCELLED'
+                                      ? 'Cancelled · '
+                                      : ev.rescheduled
+                                        ? 'Rescheduled · '
+                                        : ''}
+                                  {ev.batchName}
+                                </div>
+                                {heightPx >= 34 && (
+                                  <div className="truncate text-[10px] opacity-80">
+                                    {item.startLabel} · {ev.teacherName}
+                                    {ev.pendingRescheduleAtIso ? ' · Move pending' : ''}
+                                  </div>
+                                )}
+                              </button>
+                            );
+                          };
+
+                          // Single event: full width
+                          if (totalCount === 1) {
+                            return renderEventCard(cluster.items[0]!, '2px', 'calc(100% - 4px)');
+                          }
+
+                          // Week view (narrow columns): render a crisp stacked deck card for 2+ overlaps
+                          if (view === 'week') {
+                            return (
+                              <button
+                                key={clusterKey}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setClusterModal({
+                                    dateLabel: ymd,
+                                    timeLabel: timeRangeLabel,
+                                    items: cluster.items.map((it) => it.event),
+                                  });
+                                }}
+                                style={{
+                                  top: `${clusterTopPx}px`,
+                                  height: `${clusterHeightPx}px`,
+                                  left: '2px',
+                                  width: 'calc(100% - 4px)',
+                                }}
+                                className="group absolute z-10 cursor-pointer text-left"
+                                title={`${totalCount} classes around ${timeRangeLabel} — click to view all`}
+                              >
+                                <div className="pointer-events-none absolute inset-x-1 -bottom-0.5 top-1 rounded-md border border-primary-600/25 bg-primary-600/10" />
+                                <div className="relative flex h-full flex-col justify-between overflow-hidden rounded-md border border-primary-600/45 bg-surface px-2 py-1 shadow-xs transition-all group-hover:border-primary-600 group-hover:bg-primary-600/10">
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="truncate text-[11px] font-bold leading-tight text-primary-800">
+                                      {totalCount} classes
+                                    </span>
+                                    <span className="shrink-0 rounded-full bg-primary-600 px-1.5 py-0.2 text-[9px] font-bold text-white">
+                                      {activeCount > 0 ? activeCount : totalCount}
+                                    </span>
+                                  </div>
+                                  {clusterHeightPx >= 36 && (
+                                    <div className="truncate text-[10px] font-medium text-ink-muted">
+                                      {timeRangeLabel}
+                                    </div>
+                                  )}
+                                  {clusterHeightPx >= 52 && (
+                                    <div className="truncate text-[9px] font-medium text-primary-700 group-hover:underline">
+                                      View all →
+                                    </div>
+                                  )}
+                                </div>
+                              </button>
+                            );
+                          }
+
+                          // Day view (wide column): side-by-side up to MAX_DAY_LANES, then a "+N more" card
+                          const lanePlaced = computeOverlapLanes(cluster.items);
+                          const visibleCols = Math.min(
+                            MAX_DAY_LANES,
+                            lanePlaced[0]?.cols ?? totalCount,
+                          );
+                          const showOverflow = (lanePlaced[0]?.cols ?? 0) > MAX_DAY_LANES;
+                          const shown = showOverflow
+                            ? lanePlaced.filter((p) => p.col < MAX_DAY_LANES - 1)
+                            : lanePlaced;
+                          const hidden = showOverflow
+                            ? lanePlaced.filter((p) => p.col >= MAX_DAY_LANES - 1)
+                            : [];
+                          const colWidthPct = 100 / visibleCols;
 
                           return (
-                            <button
-                              key={ev.id}
-                              type="button"
-                              draggable={canDrag}
-                              onDragStart={(e) => {
-                                if (!canDrag) return;
-                                const rect = e.currentTarget.getBoundingClientRect();
-                                draggingRef.current = {
-                                  event: ev,
-                                  grabOffsetMin: Math.max(0, (e.clientY - rect.top) / PX_PER_MIN),
-                                };
-                              }}
-                              onDragEnd={() => {
-                                draggingRef.current = null;
-                                setDragPreview(null);
-                              }}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedEvent(ev);
-                              }}
-                              style={{
-                                top: `${topPx}px`,
-                                height: `${heightPx}px`,
-                                left: `calc(${leftPct}% + 2px)`,
-                                width: `calc(${widthPct}% - 4px)`,
-                              }}
-                              className={`absolute z-10 overflow-hidden rounded-md border px-1.5 py-0.5 text-left text-[11px] shadow-xs transition-opacity hover:opacity-90 ${eventPillClass(ev.status, ev.kind, ev.topic)} ${
-                                canDrag ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
-                              }`}
-                              title={`${item.startLabel} · ${ev.batchName} (${ev.teacherName})`}
-                            >
-                              <div className="truncate font-semibold leading-tight">
-                                {ev.status === 'CANCELLED' ? 'Cancelled · ' : ev.rescheduled ? 'Rescheduled · ' : ''}
-                                {ev.batchName}
-                              </div>
-                              {heightPx >= 34 && (
-                                <div className="truncate text-[10px] opacity-80">
-                                  {item.startLabel} · {ev.teacherName}
-                                  {ev.pendingRescheduleAtIso ? ' · Move pending' : ''}
-                                </div>
+                            <div key={clusterKey}>
+                              {shown.map(({ item, col }) =>
+                                renderEventCard(
+                                  item,
+                                  `calc(${col * colWidthPct}% + 2px)`,
+                                  `calc(${colWidthPct}% - 4px)`,
+                                ),
                               )}
-                            </button>
+                              {showOverflow && hidden.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setClusterModal({
+                                      dateLabel: ymd,
+                                      timeLabel: timeRangeLabel,
+                                      items: cluster.items.map((it) => it.event),
+                                    });
+                                  }}
+                                  style={{
+                                    top: `${clusterTopPx}px`,
+                                    height: `${clusterHeightPx}px`,
+                                    left: `calc(${(MAX_DAY_LANES - 1) * colWidthPct}% + 2px)`,
+                                    width: `calc(${colWidthPct}% - 4px)`,
+                                  }}
+                                  className="absolute z-10 flex cursor-pointer flex-col items-center justify-center rounded-md border border-dashed border-primary-600/60 bg-primary-600/10 px-2 text-center text-primary-800 transition-colors hover:bg-primary-600/20"
+                                >
+                                  <span className="text-xs font-bold">+{hidden.length} more</span>
+                                  <span className="text-[10px] text-ink-muted">Click to view all</span>
+                                </button>
+                              )}
+                            </div>
                           );
                         })}
                       </div>
@@ -820,15 +1028,16 @@ export function ScheduleCalendar({
                           const t = hmInTz(new Date(ev.scheduledAtIso), timeZone);
                           return (
                             <button
-                              key={ev.id}
+                              key={ev.displayKey ?? ev.id}
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setSelectedEvent(ev);
+                                setSelectedEvent(ev.sourceEvent ?? ev);
                               }}
                               className={`block w-full truncate rounded border px-1.5 py-0.5 text-left text-[11px] font-medium transition-opacity hover:opacity-80 ${eventPillClass(ev.status, ev.kind, ev.topic)}`}
-                              title={`${t.label} · ${ev.batchName} (${ev.teacherName})`}
+                              title={`${ev.movedFrom ? 'Moved from · ' : ''}${t.label} · ${ev.batchName} (${ev.teacherName})`}
                             >
+                              {ev.movedFrom ? 'Moved · ' : ''}
                               {t.label} {ev.batchName}
                             </button>
                           );
@@ -875,12 +1084,14 @@ export function ScheduleCalendar({
                         const t = hmInTz(new Date(ev.scheduledAtIso), timeZone);
                         return (
                           <div
-                            key={ev.id}
-                            onClick={() => setSelectedEvent(ev)}
-                            className="flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-lg border border-line px-3 py-2 text-sm hover:bg-surface-muted/50"
+                            key={ev.displayKey ?? ev.id}
+                            onClick={() => setSelectedEvent(ev.sourceEvent ?? ev)}
+                            className={`flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-sm hover:bg-surface-muted/50 ${
+                              ev.movedFrom ? 'border-danger-line bg-danger-soft/40 opacity-85' : 'border-line'
+                            }`}
                           >
                             <div>
-                              <div className="font-medium text-ink">
+                              <div className={`font-medium ${ev.movedFrom ? 'text-danger line-through' : 'text-ink'}`}>
                                 {t.label} · {ev.batchName}
                               </div>
                               <div className="text-xs text-ink-subtle">
@@ -890,14 +1101,16 @@ export function ScheduleCalendar({
                             </div>
                             <Badge
                               variant={
-                                ev.status === 'COMPLETED'
-                                  ? 'success'
-                                  : ev.status === 'CANCELLED'
-                                    ? 'neutral'
-                                    : 'info'
+                                ev.movedFrom
+                                  ? 'danger'
+                                  : ev.status === 'COMPLETED'
+                                    ? 'success'
+                                    : ev.status === 'CANCELLED'
+                                      ? 'neutral'
+                                      : 'info'
                               }
                             >
-                              {ev.status}
+                              {ev.movedFrom ? 'Moved' : ev.status}
                             </Badge>
                           </div>
                         );
@@ -945,6 +1158,87 @@ export function ScheduleCalendar({
         </div>
       )}
 
+      {/* OVERLAPPING CLASSES CLUSTER MODAL */}
+      {clusterModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          onClick={() => setClusterModal(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-line bg-surface p-5 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-ink">
+                  {clusterModal.items.length} classes · {clusterModal.timeLabel}
+                </h3>
+                <p className="mt-0.5 text-xs text-ink-subtle">{clusterModal.dateLabel}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setClusterModal(null)}
+                className="rounded-md px-2 py-1 text-sm text-ink-subtle hover:bg-surface-muted"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="mt-3 max-h-[60vh] space-y-2 overflow-y-auto pr-1">
+              {clusterModal.items.map((ev) => {
+                const t = hmInTz(new Date(ev.scheduledAtIso), timeZone);
+                return (
+                  <button
+                    key={ev.displayKey ?? ev.id}
+                    type="button"
+                    onClick={() => {
+                      setClusterModal(null);
+                      setSelectedEvent(ev.sourceEvent ?? ev);
+                    }}
+                    className={`flex w-full cursor-pointer items-start justify-between gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors hover:bg-surface-muted/60 ${
+                      ev.movedFrom
+                        ? 'border-danger-line bg-danger-soft/40 opacity-85'
+                        : 'border-line bg-surface'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div
+                        className={`truncate text-sm font-semibold ${
+                          ev.movedFrom ? 'text-danger line-through' : 'text-ink'
+                        }`}
+                      >
+                        {ev.batchName}
+                        {ev.topic ? ` — ${ev.topic}` : ''}
+                      </div>
+                      <div className="mt-0.5 truncate text-xs text-ink-muted">
+                        {t.label} · {ev.durationMinutes} min · {ev.teacherName}
+                      </div>
+                      {ev.studentNames.length > 0 && (
+                        <div className="mt-0.5 truncate text-[11px] text-ink-subtle">
+                          {ev.studentNames.join(', ')}
+                        </div>
+                      )}
+                    </div>
+                    <Badge
+                      variant={
+                        ev.movedFrom
+                          ? 'danger'
+                          : ev.status === 'COMPLETED'
+                            ? 'success'
+                            : ev.status === 'CANCELLED'
+                              ? 'neutral'
+                              : 'info'
+                      }
+                    >
+                      {ev.movedFrom ? 'Moved' : ev.status}
+                    </Badge>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* EVENT DETAIL MODAL */}
       {selectedEvent && (
         <div
@@ -985,6 +1279,23 @@ export function ScheduleCalendar({
                     Requested new slot: {ymdInTz(new Date(selectedEvent.pendingRescheduleAtIso), timeZone)} ·{' '}
                     {hmInTz(new Date(selectedEvent.pendingRescheduleAtIso), timeZone).label} IST
                   </p>
+                )}
+                {selectedEvent.rescheduleHistory?.length > 0 && (
+                  <div className="mt-2 rounded-md border border-danger-line/60 bg-danger-soft/40 px-2.5 py-2">
+                    <div className="text-[11px] font-semibold uppercase tracking-wide text-danger">
+                      Previous {selectedEvent.rescheduleHistory.length === 1 ? 'date' : 'dates'}
+                    </div>
+                    <ul className="mt-1 space-y-0.5 text-xs text-danger/90">
+                      {selectedEvent.rescheduleHistory.map((oldIso) => {
+                        const oldDt = new Date(oldIso);
+                        return (
+                          <li key={oldIso} className="line-through">
+                            {ymdInTz(oldDt, timeZone)} · {hmInTz(oldDt, timeZone).label}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
                 )}
               </div>
               <button
@@ -1027,17 +1338,9 @@ export function ScheduleCalendar({
                 </a>
               ) : selectedEvent.status === 'SCHEDULED' ? (
                 <span className="inline-flex h-9 items-center rounded-md border border-line bg-surface-muted px-3 text-xs text-ink-muted">
-                  Meet link opens 10 min before class
+                  Meet link opens {JOIN_OPEN_MINUTES_BEFORE} min before class
                 </span>
               ) : null}
-              <a
-                href={googleCalendarTemplateUrl(selectedEvent)}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex h-9 items-center rounded-md border border-line bg-surface px-3 text-xs font-medium text-ink hover:bg-surface-muted"
-              >
-                Add to Google Calendar
-              </a>
               <Link
                 href={batchHref(role, selectedEvent.batchId)}
                 className="inline-flex h-9 items-center rounded-md border border-line bg-surface px-3 text-xs font-medium text-ink hover:bg-surface-muted"
@@ -1056,36 +1359,78 @@ export function ScheduleCalendar({
 
             {canAdminEdit && (onReschedule || onStatusChange) && (
               <div className="mt-4 space-y-3 border-t border-line pt-4">
-                {onReschedule && selectedEvent.status === 'SCHEDULED' && (
+                {onReschedule && selectedEvent.status === 'SCHEDULED' && !isPastEvent(selectedEvent) && (
                   <form
                     action={async (fd) => {
                       await onReschedule(fd);
                       setSelectedEvent(null);
                     }}
-                    className="flex flex-wrap items-end gap-2"
+                    className="space-y-2"
                   >
                     <input type="hidden" name="id" value={selectedEvent.id} />
-                    <div>
-                      <label className="block text-[11px] text-ink-subtle">Move to date</label>
-                      <input
-                        name="date"
-                        type="date"
-                        defaultValue={ymdInTz(new Date(selectedEvent.scheduledAtIso), timeZone)}
-                        required
-                        className="h-8 rounded border border-line-strong bg-surface px-2 text-xs text-ink"
-                      />
+                    <div className="flex flex-wrap items-end gap-2">
+                      <div>
+                        <label className="block text-[11px] text-ink-subtle">Move to date</label>
+                        <input
+                          name="date"
+                          type="date"
+                          min={todayYmd}
+                          value={rescheduleDate}
+                          onChange={(e) => setRescheduleDate(e.target.value)}
+                          required
+                          className="h-8 rounded border border-line-strong bg-surface px-2 text-xs text-ink"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-ink-subtle">
+                          {rescheduleDayInfo ? 'Available Time (IST)' : 'Time (IST)'}
+                        </label>
+                        {rescheduleDayInfo ? (
+                          <select
+                            name="time"
+                            value={effectiveRescheduleTime}
+                            onChange={(e) => setRescheduleTime(e.target.value)}
+                            disabled={rescheduleDayInfo.slots.length === 0}
+                            required
+                            className="h-8 rounded border border-line-strong bg-surface px-2 text-xs text-ink disabled:opacity-50"
+                          >
+                            {rescheduleDayInfo.slots.length === 0 ? (
+                              <option value="">No open slots</option>
+                            ) : (
+                              rescheduleDayInfo.slots.map((s) => (
+                                <option key={s.hm} value={s.hm} disabled={s.booked}>
+                                  {s.label}
+                                </option>
+                              ))
+                            )}
+                          </select>
+                        ) : (
+                          <input
+                            name="time"
+                            type="time"
+                            value={rescheduleTime}
+                            onChange={(e) => setRescheduleTime(e.target.value)}
+                            required
+                            className="h-8 rounded border border-line-strong bg-surface px-2 text-xs text-ink"
+                          />
+                        )}
+                      </div>
+                      <Button
+                        type="submit"
+                        size="sm"
+                        disabled={
+                          Boolean(rescheduleDayInfo?.blockedReason) ||
+                          (Boolean(rescheduleDayInfo) && !effectiveRescheduleTime)
+                        }
+                      >
+                        Reschedule
+                      </Button>
                     </div>
-                    <div>
-                      <label className="block text-[11px] text-ink-subtle">Time (IST)</label>
-                      <input
-                        name="time"
-                        type="time"
-                        defaultValue={minuteToHm(hmInTz(new Date(selectedEvent.scheduledAtIso), timeZone).totalMin)}
-                        required
-                        className="h-8 rounded border border-line-strong bg-surface px-2 text-xs text-ink"
-                      />
-                    </div>
-                    <Button type="submit" size="sm">Reschedule</Button>
+                    {rescheduleDayInfo?.blockedReason && (
+                      <p className="text-[11px] font-medium text-amber-700">
+                        {rescheduleDayInfo.blockedReason}
+                      </p>
+                    )}
                   </form>
                 )}
 
@@ -1103,16 +1448,18 @@ export function ScheduleCalendar({
                           <input type="hidden" name="status" value="COMPLETED" />
                           <Button type="submit" size="sm" variant="secondary">Mark Completed</Button>
                         </form>
-                        <form
-                          action={async (fd) => {
-                            await onStatusChange(fd);
-                            setSelectedEvent(null);
-                          }}
-                        >
-                          <input type="hidden" name="id" value={selectedEvent.id} />
-                          <input type="hidden" name="status" value="CANCELLED" />
-                          <Button type="submit" size="sm" variant="ghost">Cancel Class</Button>
-                        </form>
+                        {!isPastEvent(selectedEvent) && (
+                          <form
+                            action={async (fd) => {
+                              await onStatusChange(fd);
+                              setSelectedEvent(null);
+                            }}
+                          >
+                            <input type="hidden" name="id" value={selectedEvent.id} />
+                            <input type="hidden" name="status" value="CANCELLED" />
+                            <Button type="submit" size="sm" variant="ghost">Cancel Class</Button>
+                          </form>
+                        )}
                       </>
                     )}
                     {selectedEvent.status === 'CANCELLED' && (

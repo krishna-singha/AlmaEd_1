@@ -13,6 +13,7 @@ export interface CalendarClassItem {
   kind: ClassKind;
   status: ClassStatus;
   rescheduled: boolean;
+  rescheduleHistory: string[];
   pendingRescheduleAtIso: string | null;
   topic: string | null;
   joinUrl: string | null;
@@ -173,34 +174,66 @@ export async function getCalendarDataForUser(
       : Promise.resolve([]),
   ]);
 
+  const rescheduledIds = classes.filter((c) => c.version > 1).map((c) => c.id);
+  const historyRows =
+    rescheduledIds.length > 0
+      ? await prisma.auditLog.findMany({
+          where: {
+            kind: 'class.rescheduled',
+            entityType: 'class',
+            entityId: { in: rescheduledIds },
+          },
+          orderBy: { createdAt: 'asc' },
+          select: { entityId: true, metadata: true },
+        })
+      : [];
+
+  const historyByClass = new Map<string, string[]>();
+  for (const row of historyRows) {
+    if (!row.entityId) continue;
+    const meta = row.metadata as { fromIso?: unknown } | null;
+    if (typeof meta?.fromIso !== 'string' || !meta.fromIso) continue;
+    const parsed = new Date(meta.fromIso);
+    if (Number.isNaN(parsed.getTime())) continue;
+    const iso = parsed.toISOString();
+    const list = historyByClass.get(row.entityId) ?? [];
+    if (!list.includes(iso)) list.push(iso);
+    historyByClass.set(row.entityId, list);
+  }
+
   return {
     timeZone,
-    events: classes.map((c) => ({
-      id: c.id,
-      batchId: c.batch.id,
-      batchName: c.batch.name,
-      teacherId: c.teacher.id,
-      teacherName: c.teacher.name,
-      scheduledAtIso: c.scheduledAt.toISOString(),
-      durationMinutes: c.durationMinutes,
-      kind: c.kind,
-      status: c.status,
-      rescheduled: c.version > 1 && c.status === 'SCHEDULED',
-      pendingRescheduleAtIso: c.rescheduleRequests[0]?.newAt.toISOString() ?? null,
-      topic: c.topic,
-      joinUrl:
-        c.joinUrl && isJoinWindowOpen(c.scheduledAt, c.durationMinutes)
-          ? `/api/classes/${c.id}/join`
-          : null,
-      studentNames:
-        role === Role.STUDENT
-          ? []
-          : role === Role.GUARDIAN
-            ? c.batch.students
-                .filter((s) => guardianStudentIds.includes(s.studentId))
-                .map((s) => s.student.name)
-            : c.batch.students.map((s) => s.student.name),
-    })),
+    events: classes.map((c) => {
+      const currentIso = c.scheduledAt.toISOString();
+      const history = (historyByClass.get(c.id) ?? []).filter((iso) => iso !== currentIso);
+      return {
+        id: c.id,
+        batchId: c.batch.id,
+        batchName: c.batch.name,
+        teacherId: c.teacher.id,
+        teacherName: c.teacher.name,
+        scheduledAtIso: currentIso,
+        durationMinutes: c.durationMinutes,
+        kind: c.kind,
+        status: c.status,
+        rescheduled: c.version > 1 && c.status === 'SCHEDULED',
+        rescheduleHistory: history,
+        pendingRescheduleAtIso: c.rescheduleRequests[0]?.newAt.toISOString() ?? null,
+        topic: c.topic,
+        joinUrl:
+          c.joinUrl && isJoinWindowOpen(c.scheduledAt, c.durationMinutes)
+            ? `/api/classes/${c.id}/join`
+            : null,
+        studentNames:
+          role === Role.STUDENT
+            ? []
+            : role === Role.GUARDIAN
+              ? c.batch.students
+                  .filter((s) => guardianStudentIds.includes(s.studentId))
+                  .map((s) => s.student.name)
+              : c.batch.students.map((s) => s.student.name),
+      };
+    }),
     holidays: holidays.map((h) => ({ id: h.id, date: h.date, name: h.name })),
     leaves: leaves.map((l) => ({
       id: l.id,

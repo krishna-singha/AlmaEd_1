@@ -261,12 +261,19 @@ export async function rescheduleClass(input: {
         batchId: true,
         teacherId: true,
         status: true,
+        scheduledAt: true,
         durationMinutes: true,
         batch: { select: { students: { select: { studentId: true } } } },
       },
     });
     if (!existing || existing.status !== 'SCHEDULED') {
       throw new Error('Only scheduled classes can be moved');
+    }
+    if (existing.scheduledAt.getTime() <= Date.now()) {
+      throw new Error('Past classes cannot be rescheduled.');
+    }
+    if (input.newAt.getTime() <= Date.now()) {
+      throw new Error('Please choose a future date and time.');
     }
 
     await Promise.all([
@@ -292,7 +299,19 @@ export async function rescheduleClass(input: {
       batchId: existing.batchId,
       scheduledAt: next.scheduledAt.toISOString(),
     });
-    await recordAudit(tx, input.actorId, 'class', `Rescheduled class ${next.id}`);
+    await tx.auditLog.create({
+      data: {
+        actorId: input.actorId,
+        kind: 'class.rescheduled',
+        entityType: 'class',
+        entityId: next.id,
+        metadata: {
+          fromIso: existing.scheduledAt.toISOString(),
+          toIso: next.scheduledAt.toISOString(),
+        },
+        text: `Rescheduled class ${next.id} from ${existing.scheduledAt.toISOString()} to ${next.scheduledAt.toISOString()}`,
+      },
+    });
     return { ...next, batchId: existing.batchId };
   }, { timeout: 20000, maxWait: 10000 });
 
@@ -305,6 +324,16 @@ export async function rescheduleClass(input: {
 
 export async function cancelClass(classId: string, actorId: string): Promise<void> {
   const batchId = await prisma.$transaction(async (tx) => {
+    const existing = await tx.class.findUnique({
+      where: { id: classId },
+      select: { id: true, batchId: true, status: true, scheduledAt: true },
+    });
+    if (!existing || existing.status !== 'SCHEDULED') {
+      throw new Error('Only scheduled classes can be cancelled.');
+    }
+    if (existing.scheduledAt.getTime() <= Date.now()) {
+      throw new Error('Past classes cannot be cancelled.');
+    }
     await cancelClassDeliveries(tx, classId);
     const updated = await tx.class.update({
       where: { id: classId },

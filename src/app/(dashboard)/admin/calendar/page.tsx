@@ -201,11 +201,20 @@ export default async function AdminCalendarPage({
           select: {
             id: true,
             teacherId: true,
+            status: true,
+            scheduledAt: true,
             durationMinutes: true,
             batch: { select: { students: { select: { studentId: true } } } },
           },
         });
         if (!existing) throw new Error('Class not found');
+        if (existing.status !== 'SCHEDULED') throw new Error('Only scheduled classes can be moved.');
+        if (existing.scheduledAt.getTime() <= Date.now()) {
+          throw new Error('Past classes cannot be rescheduled.');
+        }
+        if (scheduledAt.getTime() <= Date.now()) {
+          throw new Error('Please choose a future date and time.');
+        }
         await assertTeacherAvailable(tx, existing.teacherId, scheduledAt, existing.durationMinutes);
         await assertStudentsAvailable(
           tx,
@@ -219,7 +228,19 @@ export default async function AdminCalendarPage({
           data: { scheduledAt, version: { increment: 1 } },
           select: { id: true, batchId: true, durationMinutes: true, calendarEventId: true, topic: true },
         });
-        await recordAudit(tx, actor.id, 'class.rescheduled', `Rescheduled class ${id} to ${date} ${time} IST`);
+        await tx.auditLog.create({
+          data: {
+            actorId: actor.id,
+            kind: 'class.rescheduled',
+            entityType: 'class',
+            entityId: id,
+            metadata: {
+              fromIso: existing.scheduledAt.toISOString(),
+              toIso: scheduledAt.toISOString(),
+            },
+            text: `Rescheduled class ${id} to ${date} ${time} IST`,
+          },
+        });
         return cls;
       });
     } catch (err) {
@@ -252,15 +273,38 @@ export default async function AdminCalendarPage({
     const nextStatus = String(formData.get('status') ?? '') as ClassStatus;
     if (!id || !Object.values(ClassStatus).includes(nextStatus)) return;
 
-    const updated = await prisma.$transaction(async (tx) => {
-      const cls = await tx.class.update({
-        where: { id },
-        data: { status: nextStatus, version: { increment: 1 } },
-        select: { id: true, batchId: true, calendarEventId: true },
+    let updated: { id: string; batchId: string; calendarEventId: string | null } | null = null;
+    let errorMsg: string | null = null;
+    try {
+      updated = await prisma.$transaction(async (tx) => {
+        const existing = await tx.class.findUnique({
+          where: { id },
+          select: { id: true, status: true, scheduledAt: true },
+        });
+        if (!existing) throw new Error('Class not found');
+        if (nextStatus === 'CANCELLED') {
+          if (existing.status !== 'SCHEDULED') {
+            throw new Error('Only scheduled classes can be cancelled.');
+          }
+          if (existing.scheduledAt.getTime() <= Date.now()) {
+            throw new Error('Past classes cannot be cancelled.');
+          }
+        }
+        const cls = await tx.class.update({
+          where: { id },
+          data: { status: nextStatus, version: { increment: 1 } },
+          select: { id: true, batchId: true, calendarEventId: true },
+        });
+        await recordAudit(tx, actor.id, 'class.status_changed', `Changed class ${id} to ${nextStatus}`);
+        return cls;
       });
-      await recordAudit(tx, actor.id, 'class.status_changed', `Changed class ${id} to ${nextStatus}`);
-      return cls;
-    });
+    } catch (err) {
+      errorMsg = friendlyCalendarError(err);
+    }
+
+    if (errorMsg || !updated) {
+      redirect(`/admin/calendar?error=${encodeURIComponent(errorMsg ?? 'Could not update class status.')}`);
+    }
 
     if (nextStatus === 'CANCELLED' && updated.calendarEventId) {
       await deleteGoogleCalendarEvent(updated.calendarEventId);

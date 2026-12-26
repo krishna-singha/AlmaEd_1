@@ -145,6 +145,7 @@ export function BatchClassesTable({
       <TableBody>
         {sorted.map((c) => {
           const dt = new Date(c.scheduledAtIso);
+          const isPast = dt.getTime() <= nowDate.getTime();
           return (
             <TableRow key={c.id}>
               <TableCell className="font-medium text-ink">
@@ -218,7 +219,7 @@ export function BatchClassesTable({
                     initialTopic={c.topic}
                     initialMaterials={c.materials}
                   />
-                  {c.status === 'SCHEDULED' && (
+                  {c.status === 'SCHEDULED' && !isPast && (
                     <ClassRowActions
                       classId={c.id}
                       defaultDate={c.defaultDate}

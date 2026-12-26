@@ -379,7 +379,13 @@ export default async function AdminBatchDetailPage({
     const admin = await requireRole('ADMIN');
     const classId = String(formData.get('classId') ?? '');
     if (!classId) return;
-    await cancelClass(classId, admin.id);
+    let errorMsg: string | null = null;
+    try {
+      await cancelClass(classId, admin.id);
+    } catch (err) {
+      errorMsg = friendlyScheduleError(err);
+    }
+    if (errorMsg) redirect(tabUrl(id, 'classes', { error: errorMsg }));
     revalidatePath(`/admin/batches/${id}`);
     redirect(tabUrl(id, 'classes', { ok: 'Class cancelled.' }));
   }
