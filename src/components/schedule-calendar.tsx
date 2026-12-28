@@ -154,6 +154,72 @@ function groupOverlappingSpans<T extends TimedSpan>(spans: T[]): OverlapCluster<
 
 const MAX_DAY_LANES = 3;
 
+function CalendarEventCard({
+  item,
+  leftStyle,
+  widthStyle,
+  canDrag,
+  onDragStartEvent,
+  onDragEndEvent,
+  onSelectEvent,
+}: {
+  item: PositionedEvent;
+  leftStyle: string;
+  widthStyle: string;
+  canDrag: boolean;
+  onDragStartEvent: (ev: CalendarClassItem, grabOffsetMin: number) => void;
+  onDragEndEvent: () => void;
+  onSelectEvent: (ev: CalendarClassItem) => void;
+}) {
+  const ev = item.event;
+  const topPx = item.startMin * PX_PER_MIN;
+  const heightPx = Math.max(22, (item.endMin - item.startMin) * PX_PER_MIN);
+
+  return (
+    <button
+      type="button"
+      draggable={canDrag}
+      onDragStart={(e) => {
+        if (!canDrag) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        onDragStartEvent(ev.sourceEvent ?? ev, Math.max(0, (e.clientY - rect.top) / PX_PER_MIN));
+      }}
+      onDragEnd={onDragEndEvent}
+      onClick={(e) => {
+        e.stopPropagation();
+        onSelectEvent(ev.sourceEvent ?? ev);
+      }}
+      style={{
+        top: `${topPx}px`,
+        height: `${heightPx}px`,
+        left: leftStyle,
+        width: widthStyle,
+      }}
+      className={`absolute z-10 overflow-hidden rounded-md border px-1.5 py-0.5 text-left text-[11px] shadow-xs transition-opacity hover:opacity-90 ${eventPillClass(ev.status, ev.kind, ev.topic)} ${
+        canDrag ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+      }`}
+      title={`${ev.movedFrom ? 'Moved from · ' : ''}${item.startLabel} · ${ev.batchName} (${ev.teacherName})`}
+    >
+      <div className="truncate font-semibold leading-tight">
+        {ev.movedFrom
+          ? 'Moved · '
+          : ev.status === 'CANCELLED'
+            ? 'Cancelled · '
+            : ev.rescheduled
+              ? 'Rescheduled · '
+              : ''}
+        {ev.batchName}
+      </div>
+      {heightPx >= 34 && (
+        <div className="truncate text-[10px] opacity-80">
+          {item.startLabel} · {ev.teacherName}
+          {ev.pendingRescheduleAtIso ? ' · Move pending' : ''}
+        </div>
+      )}
+    </button>
+  );
+}
+
 export function ScheduleCalendar({
   role,
   timeZone,
@@ -212,13 +278,22 @@ export function ScheduleCalendar({
     return new Date(ev.scheduledAtIso).getTime() <= (nowDate ?? new Date()).getTime();
   }
 
-  useEffect(() => {
-    if (!selectedEvent) return;
-    const evDate = ymdInTz(new Date(selectedEvent.scheduledAtIso), timeZone);
-    const evTime = minuteToHm(hmInTz(new Date(selectedEvent.scheduledAtIso), timeZone).totalMin);
+  function openEventModal(ev: CalendarClassItem) {
+    const evDate = ymdInTz(new Date(ev.scheduledAtIso), timeZone);
+    const evTime = minuteToHm(hmInTz(new Date(ev.scheduledAtIso), timeZone).totalMin);
     setRescheduleDate(evDate < todayYmd ? todayYmd : evDate);
     setRescheduleTime(evTime);
-  }, [selectedEvent, timeZone, todayYmd]);
+    setSelectedEvent(ev);
+  }
+
+  function handleDragStartEvent(ev: CalendarClassItem, grabOffsetMin: number) {
+    draggingRef.current = { event: ev, grabOffsetMin };
+  }
+
+  function handleDragEndEvent() {
+    draggingRef.current = null;
+    setDragPreview(null);
+  }
 
   const rescheduleBatch = useMemo(
     () => (selectedEvent ? batches.find((b) => b.id === selectedEvent.batchId) ?? null : null),
@@ -445,7 +520,7 @@ export function ScheduleCalendar({
             )}
             <button
               type="button"
-              onClick={() => setSelectedEvent(nextClass)}
+              onClick={() => openEventModal(nextClass)}
               className="inline-flex h-7 items-center rounded-md border border-line bg-surface px-2.5 text-[11px] font-medium text-ink hover:bg-surface-muted"
             >
               Details
@@ -782,77 +857,27 @@ export function ScheduleCalendar({
                           const timeRangeLabel =
                             firstLabel === lastLabel ? firstLabel : `${firstLabel} – ${lastLabel}`;
 
-                          // Helper to render one full event button
-                          const renderEventCard = (
-                            item: PositionedEvent,
-                            leftStyle: string,
-                            widthStyle: string,
-                          ) => {
-                            const ev = item.event;
-                            const topPx = item.startMin * PX_PER_MIN;
-                            const heightPx = Math.max(22, (item.endMin - item.startMin) * PX_PER_MIN);
-                            const canDrag =
-                              canAdminEdit &&
-                              Boolean(onReschedule) &&
-                              !ev.movedFrom &&
-                              ev.status === 'SCHEDULED' &&
-                              !isPastEvent(ev);
-
-                            return (
-                              <button
-                                key={ev.displayKey ?? ev.id}
-                                type="button"
-                                draggable={canDrag}
-                                onDragStart={(e) => {
-                                  if (!canDrag) return;
-                                  const rect = e.currentTarget.getBoundingClientRect();
-                                  draggingRef.current = {
-                                    event: ev.sourceEvent ?? ev,
-                                    grabOffsetMin: Math.max(0, (e.clientY - rect.top) / PX_PER_MIN),
-                                  };
-                                }}
-                                onDragEnd={() => {
-                                  draggingRef.current = null;
-                                  setDragPreview(null);
-                                }}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setSelectedEvent(ev.sourceEvent ?? ev);
-                                }}
-                                style={{
-                                  top: `${topPx}px`,
-                                  height: `${heightPx}px`,
-                                  left: leftStyle,
-                                  width: widthStyle,
-                                }}
-                                className={`absolute z-10 overflow-hidden rounded-md border px-1.5 py-0.5 text-left text-[11px] shadow-xs transition-opacity hover:opacity-90 ${eventPillClass(ev.status, ev.kind, ev.topic)} ${
-                                  canDrag ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
-                                }`}
-                                title={`${ev.movedFrom ? 'Moved from · ' : ''}${item.startLabel} · ${ev.batchName} (${ev.teacherName})`}
-                              >
-                                <div className="truncate font-semibold leading-tight">
-                                  {ev.movedFrom
-                                    ? 'Moved · '
-                                    : ev.status === 'CANCELLED'
-                                      ? 'Cancelled · '
-                                      : ev.rescheduled
-                                        ? 'Rescheduled · '
-                                        : ''}
-                                  {ev.batchName}
-                                </div>
-                                {heightPx >= 34 && (
-                                  <div className="truncate text-[10px] opacity-80">
-                                    {item.startLabel} · {ev.teacherName}
-                                    {ev.pendingRescheduleAtIso ? ' · Move pending' : ''}
-                                  </div>
-                                )}
-                              </button>
-                            );
-                          };
-
                           // Single event: full width
                           if (totalCount === 1) {
-                            return renderEventCard(cluster.items[0]!, '2px', 'calc(100% - 4px)');
+                            const onlyItem = cluster.items[0]!;
+                            const onlyCanDrag =
+                              canAdminEdit &&
+                              Boolean(onReschedule) &&
+                              !onlyItem.event.movedFrom &&
+                              onlyItem.event.status === 'SCHEDULED' &&
+                              !isPastEvent(onlyItem.event);
+                            return (
+                              <CalendarEventCard
+                                key={onlyItem.id}
+                                item={onlyItem}
+                                leftStyle="2px"
+                                widthStyle="calc(100% - 4px)"
+                                canDrag={onlyCanDrag}
+                                onDragStartEvent={handleDragStartEvent}
+                                onDragEndEvent={handleDragEndEvent}
+                                onSelectEvent={openEventModal}
+                              />
+                            );
                           }
 
                           // Week view (narrow columns): render a crisp stacked deck card for 2+ overlaps
@@ -920,13 +945,24 @@ export function ScheduleCalendar({
 
                           return (
                             <div key={clusterKey}>
-                              {shown.map(({ item, col }) =>
-                                renderEventCard(
-                                  item,
-                                  `calc(${col * colWidthPct}% + 2px)`,
-                                  `calc(${colWidthPct}% - 4px)`,
-                                ),
-                              )}
+                              {shown.map(({ item, col }) => (
+                                <CalendarEventCard
+                                  key={item.id}
+                                  item={item}
+                                  leftStyle={`calc(${col * colWidthPct}% + 2px)`}
+                                  widthStyle={`calc(${colWidthPct}% - 4px)`}
+                                  canDrag={
+                                    canAdminEdit &&
+                                    Boolean(onReschedule) &&
+                                    !item.event.movedFrom &&
+                                    item.event.status === 'SCHEDULED' &&
+                                    !isPastEvent(item.event)
+                                  }
+                                  onDragStartEvent={handleDragStartEvent}
+                                  onDragEndEvent={handleDragEndEvent}
+                                  onSelectEvent={openEventModal}
+                                />
+                              ))}
                               {showOverflow && hidden.length > 0 && (
                                 <button
                                   type="button"
@@ -1032,7 +1068,7 @@ export function ScheduleCalendar({
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setSelectedEvent(ev.sourceEvent ?? ev);
+                                openEventModal(ev.sourceEvent ?? ev);
                               }}
                               className={`block w-full truncate rounded border px-1.5 py-0.5 text-left text-[11px] font-medium transition-opacity hover:opacity-80 ${eventPillClass(ev.status, ev.kind, ev.topic)}`}
                               title={`${ev.movedFrom ? 'Moved from · ' : ''}${t.label} · ${ev.batchName} (${ev.teacherName})`}
@@ -1085,7 +1121,7 @@ export function ScheduleCalendar({
                         return (
                           <div
                             key={ev.displayKey ?? ev.id}
-                            onClick={() => setSelectedEvent(ev.sourceEvent ?? ev)}
+                            onClick={() => openEventModal(ev.sourceEvent ?? ev)}
                             className={`flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-sm hover:bg-surface-muted/50 ${
                               ev.movedFrom ? 'border-danger-line bg-danger-soft/40 opacity-85' : 'border-line'
                             }`}
@@ -1192,7 +1228,7 @@ export function ScheduleCalendar({
                     type="button"
                     onClick={() => {
                       setClusterModal(null);
-                      setSelectedEvent(ev.sourceEvent ?? ev);
+                      openEventModal(ev.sourceEvent ?? ev);
                     }}
                     className={`flex w-full cursor-pointer items-start justify-between gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors hover:bg-surface-muted/60 ${
                       ev.movedFrom
