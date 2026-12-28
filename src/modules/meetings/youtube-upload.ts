@@ -56,7 +56,7 @@ export async function uploadStagedRecordingToYouTube(classId: string): Promise<{
     where: {
       id: classId,
       recordingStagingKey: { not: null },
-      driveRecordingUrl: null,
+      recordingStatus: { in: ['STAGED', 'FAILED'] },
       OR: [{ recordingLeaseUntil: null }, { recordingLeaseUntil: { lt: now } }],
     },
     data: {

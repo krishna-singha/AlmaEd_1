@@ -427,7 +427,6 @@ export const sweepStagedRecordings = inngest.createFunction(
       where: {
         recordingStatus: 'STAGED',
         recordingStagingKey: { not: null },
-        driveRecordingUrl: null,
         OR: [{ recordingLeaseUntil: null }, { recordingLeaseUntil: { lt: now } }],
       },
       select: { id: true },

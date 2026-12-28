@@ -595,7 +595,7 @@ export default async function AdminQueuesPage({
                         {r.recordingStagingExpiresAt ? formatIstDay(r.recordingStagingExpiresAt) : '—'}
                       </TableCell>
                       <TableCell>
-                        {r.recordingStagingKey && !r.driveRecordingUrl && isYouTubeUploadConfigured() ? (
+                        {r.recordingStagingKey && r.recordingStatus !== 'PUBLISHED' && isYouTubeUploadConfigured() ? (
                           <form action={retryYouTubeJobAction}>
                             <input type="hidden" name="classId" value={r.id} />
                             <Button type="submit" size="sm" variant="outline">
