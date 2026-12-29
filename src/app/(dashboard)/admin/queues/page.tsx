@@ -296,37 +296,36 @@ export default async function AdminQueuesPage({
         title="Inngest Jobs & Queues"
         description="Monitor background workers, scheduled vs due deliveries, outbox events, YouTube video jobs, and AI transcript processing."
         action={
-          <div className="flex flex-wrap items-center gap-2">
-            <Link
-              href={`/admin/queues?tab=${tab}`}
-              className={buttonVariants({ size: 'sm', variant: 'outline' })}
-            >
-              Refresh
-            </Link>
-            <div className="flex flex-wrap items-center gap-1 rounded-lg border border-line bg-surface p-1 text-xs">
-              {([
-                { key: 'all', label: 'Overview' },
-                { key: 'due', label: `Due / Expired (${dueNowCount + expiredPendingCount})` },
-                { key: 'scheduled', label: `Scheduled (${scheduledFutureCount})` },
-                { key: 'failed', label: `Failed (${failedDeliveries})` },
-                { key: 'recordings', label: `Video Jobs (${recordingJobs.length})` },
-                { key: 'transcripts', label: `AI Jobs (${transcriptJobs.length})` },
-                { key: 'outbox', label: `Outbox (${outboxPendingCount})` },
-              ] as const).map((t) => (
-                <Link
-                  key={t.key}
-                  href={`/admin/queues?tab=${t.key}`}
-                  className={`rounded-md px-2.5 py-1 font-medium ${
-                    tab === t.key ? 'bg-primary-600 text-white' : 'text-ink-muted hover:text-ink'
-                  }`}
-                >
-                  {t.label}
-                </Link>
-              ))}
-            </div>
-          </div>
+          <Link
+            href={`/admin/queues?tab=${tab}`}
+            className={buttonVariants({ size: 'sm', variant: 'outline' })}
+          >
+            Refresh
+          </Link>
         }
       />
+
+      <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-line bg-surface p-1 text-xs">
+        {([
+          { key: 'all', label: 'Overview' },
+          { key: 'due', label: `Due / Expired (${dueNowCount + expiredPendingCount})` },
+          { key: 'scheduled', label: `Scheduled (${scheduledFutureCount})` },
+          { key: 'failed', label: `Failed (${failedDeliveries})` },
+          { key: 'recordings', label: `Video Jobs (${recordingJobs.length})` },
+          { key: 'transcripts', label: `AI Jobs (${transcriptJobs.length})` },
+          { key: 'outbox', label: `Outbox (${outboxPendingCount})` },
+        ] as const).map((t) => (
+          <Link
+            key={t.key}
+            href={`/admin/queues?tab=${t.key}`}
+            className={`rounded-md px-2.5 py-1 font-medium ${
+              tab === t.key ? 'bg-primary-600 text-white' : 'text-ink-muted hover:text-ink'
+            }`}
+          >
+            {t.label}
+          </Link>
+        ))}
+      </div>
 
       <FlashBanner message={sp.ok} variant="success" durationMs={5000} clearParams={['ok']} />
       <FlashBanner message={sp.error} variant="danger" durationMs={7000} clearParams={['error']} />
